@@ -1,0 +1,12 @@
+build/
+build-*/
+CMakeFiles/
+CMakeCache.txt
+*.o
+*.a
+*.so
+*.dylib
+.vscode/
+.idea/
+*.swp
+.DS_Store

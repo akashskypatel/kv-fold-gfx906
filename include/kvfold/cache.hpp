@@ -1,0 +1,84 @@
+#pragma once
+// Engine-agnostic C++17 Pimpl runtime for Fold-KV v4.4 on AMD Instinct MI50 (gfx906).
+#include "kvfold/config.hpp"
+
+namespace kvfold {
+
+class FoldKvCache {
+public:
+    FoldKvCache();
+    ~FoldKvCache();
+    FoldKvCache(const FoldKvCache &) = delete;
+    FoldKvCache & operator=(const FoldKvCache &) = delete;
+    FoldKvCache(FoldKvCache && other) noexcept;
+    FoldKvCache & operator=(FoldKvCache && other) noexcept;
+
+    // Initialize device slabs for one attention layer.
+    bool init(const Geometry & geom, const Config & cfg = {},
+              Allocator allocator = {}, Logger logger = {});
+    void reset();
+
+    bool   ready() const;
+    size_t bytes() const;
+    int    packed_chunks() const;
+
+    // Pack newly aged-out cold pages into pre-RoPE KIVI-3 (+ H32 + 16-token M_IR INT8 radar).
+    // When is_ring=true, d_K/d_V are indexed via hot_slot(pos, S).
+    void ingest(const __half * d_K, const __half * d_V, int n_kv, hipStream_t stream,
+                bool is_ring = false, Layout layout = {});
+
+    // Prefill helper (ring mode): reconstruct d_K_lin[0..pbase-1] / d_V_lin[0..pbase-1] from
+    // the cold archive + FP16 hot ring so prefill attention runs at full FP16 speed.
+    void materialize_prefill(__half * d_K_lin, __half * d_V_lin,
+                             const __half * d_K_hot, const __half * d_V_hot,
+                             int pbase, hipStream_t stream,
+                             Layout lin_layout = {}, Layout hot_layout = {});
+
+    // Prefill helper (ring mode): pack newly aged-out cold pages from linear scratch into the
+    // cold archive and update the compact FP16 hot ring buffer.
+    void ingest_prefill(const __half * d_K_lin, const __half * d_V_lin,
+                        __half * d_K_hot, __half * d_V_hot,
+                        int pbase, int nt, hipStream_t stream,
+                        Layout lin_layout = {}, Layout hot_layout = {});
+
+    // Gather n_pos arbitrary token positions (from d_positions, or 0..n_pos-1 if null) into
+    // contiguous token-major FP16 buffers d_K_out/d_V_out [n_pos, Hkv, d].
+    void gather_kv(const int32_t * d_positions, int n_pos,
+                   const __half * d_K_hot, const __half * d_V_hot,
+                   __half * d_K_out, __half * d_V_out,
+                   int n_kv, hipStream_t stream,
+                   bool is_ring = true, Layout hot_layout = {});
+
+    // Fused indexed MQA tile attention directly over FP16 hot ring + Lloyd-Max cold archive.
+    // Writes partials in [n_heads, tiles, full_dim + 2] layout (unnormalized weighted V, max, sum)
+    // with tile size 32, eliminating the gather_kv -> FP16 scratch round-trip on NoPE indexed MQA.
+    bool indexed_mqa_decode(const float * d_q, const int32_t * d_positions,
+                            const __half * d_K_hot, const __half * d_V_hot,
+                            float * d_partials, int n_heads, int full_dim,
+                            int limit, int n_kv, hipStream_t stream,
+                            bool is_ring = true, Layout hot_layout = {});
+
+    // Run Fold-KV v4.4 decode for a single token (n_kv keys in K/V). Returns false when n_kv is
+    // still within the hot-window / short-context threshold (caller falls back to dense FP16).
+    // Optional d_gate ([n_head, head_dim]) applies post-attention sigmoid gating; optional d_sink
+    // ([n_head]) adds a learned per-head attention sink logit (value 0).
+    bool decode_attn(
+        const float  * d_q,
+        const __half * d_K,
+        const __half * d_V,
+        const float  * d_gate,
+        float        * d_out,
+        int            n_kv,
+        float          attn_scale,
+        hipStream_t    stream,
+        bool           is_ring = false,
+        Layout         layout  = {},
+        const float  * d_sink  = nullptr
+    );
+
+private:
+    struct Impl;
+    Impl * impl_ = nullptr;
+};
+
+} // namespace kvfold

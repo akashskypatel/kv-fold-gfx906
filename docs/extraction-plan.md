@@ -1,6 +1,6 @@
 # Fold-KV Kernel Extraction & Portability Plan (`kv-fold-gfx906`)
 
-> **Status**: Planning complete — awaiting extraction kickoff  
+> **Status**: Phases 0–2 complete — ready for Phase 3 (GPU tests & benchmarks)  
 > **Source Repo**: `/workspace/ruby-gfx906` (`feat/monoidfoldcache-fold-kv` @ `6481c81`, Fold-KV v4.4)  
 > **Target Repo**: `/workspace/kv-fold-gfx906`  
 > **Primary Target**: AMD Instinct MI50 / Vega 20 (`gfx906`, Wave64, ROCm/HIP) with portable HIP fallback for other ROCm/CUDA-HIP targets.
@@ -119,18 +119,18 @@ Legend: `[ ]` Not started · `[/]` In progress · `[x]` Complete · `[!]` Blocke
 ### Phase 0 — Planning & Repo Bootstrap
 - [x] **0.1** Audit `ruby-gfx906` Fold-KV v4.4 files, kernel inventory, build flags (`-ffp-contract=off`), and `g9` couplings.
 - [x] **0.2** Create `/workspace/kv-fold-gfx906/docs/extraction-plan.md` with architecture and status-tracked task list.
-- [ ] **0.3** Initialize `kv-fold-gfx906` repository metadata (`README.md`, `LICENSE`, `.gitignore`, base `CMakeLists.txt` targeting `gfx906` with configurable `KVFOLD_GPU_TARGETS`).
+- [x] **0.3** Initialize `kv-fold-gfx906` repository metadata (`README.md`, `LICENSE`, `.gitignore`, base `CMakeLists.txt` targeting `gfx906` with configurable `KVFOLD_HIP_ARCH`).
 
 ### Phase 1 — Public Headers & Engine-Agnostic API
-- [ ] **1.1** Port `src/kernels/fold_kv.cuh` -> `include/kvfold/primitives.cuh` under `namespace kvfold` (keep all `gfx906` intrinsics, `H32`, Lloyd-Max 3b/2b, Philox4x32-10, portable fallbacks).
-- [ ] **1.2** Create `include/kvfold/config.hpp` (`Geometry`, `Config`, `Layout`, `Allocator`, `LogFn`, `estimate_bytes`, `should_enable`, optional `apply_env_overrides`).
-- [ ] **1.3** Create `include/kvfold/cache.hpp` (`kvfold::FoldKvCache` Pimpl class with `init(Geometry, Config, Allocator)`, `reset`, `ingest`, `materialize_prefill`, `ingest_prefill`, `gather_kv`, `indexed_mqa_decode`, `decode_attn`).
-- [ ] **1.4** Create `include/kvfold/kvfold_c.h` stable C ABI header (`kvfold_handle_t`, `kvfold_geometry_t`, `kvfold_config_t`, `kvfold_layout_t`).
+- [x] **1.1** Port `src/kernels/fold_kv.cuh` -> `include/kvfold/primitives.cuh` under `namespace kvfold` (keep all `gfx906` intrinsics, `H32`, Lloyd-Max 3b/2b, Philox4x32-10, portable fallbacks).
+- [x] **1.2** Create `include/kvfold/config.hpp` (`Geometry`, `Config`, `Layout`, `Allocator`, `Logger`/`LogFn`, `estimate_layer_archive_bytes`, `estimate_total_bytes`, `should_enable`, optional `apply_env_overrides`).
+- [x] **1.3** Create `include/kvfold/cache.hpp` (`kvfold::FoldKvCache` Pimpl class with `init(Geometry, Config, Allocator, Logger)`, `reset`, `ingest`, `materialize_prefill`, `ingest_prefill`, `gather_kv`, `indexed_mqa_decode`, `decode_attn`).
+- [x] **1.4** Create `include/kvfold/kvfold_c.h` stable C ABI header (`kvfold_handle_t`, `kvfold_geometry_t`, `kvfold_config_t`, `kvfold_layout_t`).
 
 ### Phase 2 — Kernel & Runtime Extraction
-- [ ] **2.1** Split/port `src/kernels/fold_kv.hip` into `src/fold_kv_kernels.hip` (pure device kernels) and `src/fold_kv_cache.hip` (`FoldKvCache::Impl` using `Config`, `Allocator`, `LogFn`, zero hardcoded `G9_FOLD_*` env reads).
-- [ ] **2.2** Implement `src/kvfold_c.cpp` thin C ABI wrapper over `kvfold::FoldKvCache`.
-- [ ] **2.3** Enforce `-ffp-contract=off` on `src/fold_kv_kernels.hip` in `CMakeLists.txt` and add `kvfold::kvfold` exported CMake target + `kvfoldConfig.cmake.in`.
+- [x] **2.1** Split/port `src/kernels/fold_kv.hip` into `src/fold_kv_kernels.cuh` (pure device kernels, single-TU included to avoid `-fgpu-rdc`) and `src/fold_kv_cache.hip` (`FoldKvCache::Impl` using `Config`, `Allocator`, `Logger`, `custom_inv_freq`, zero hardcoded `G9_FOLD_*` env reads).
+- [x] **2.2** Implement `src/kvfold_c.cpp` thin C ABI wrapper over `kvfold::FoldKvCache`.
+- [x] **2.3** Enforce `-ffp-contract=off` on `src/fold_kv_cache.hip` in `CMakeLists.txt` and add `kvfold::kvfold` exported CMake target + `kvfoldConfig.cmake.in`.
 
 ### Phase 3 — Verification Suite & Benchmarks (on MI50 `gfx906`)
 - [ ] **3.1** Build `tests/test_primitives.hip`: verify `H32(H32(x)) == x` (<1e-5), LM3/LM2 centroid symmetry & roundtrip, `fold_ubfe3`/`fold_ubfe2`, `fold_sdot4`, Philox4x32-10 uniformity.
