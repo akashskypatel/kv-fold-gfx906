@@ -2,6 +2,8 @@
 
 `kv-fold-gfx906` implements a standalone, inference-engine-agnostic HIP runtime for **Fold-KV v4.4**, designed for long-context LLM decoding on AMD Instinct MI50 / Vega 20 (`gfx906`, Wave64, 32 GB HBM2) with portable HIP fallbacks for other targets.
 
+For MI50 `16K → 256K` benchmark tables and `g9-kld` quality parity, see [`benchmarks.md`](benchmarks.md).
+
 ---
 
 ## 1. Memory Hierarchy (Ring + Cold Archive)
@@ -12,7 +14,7 @@ For a sequence of length $n_{\text{kv}}$ with sink budget $S$ (default $4$), pag
   - Stores exact FP16 sinks $[0, S)$ and the recent hot tail $[S + M B, n_{\text{kv}})$ via power-of-2 ring indexing:
     $$\text{slot}(p) = \begin{cases} p & p < S \\ S + ((p - S) \bmod 1024) & p \ge S \end{cases}$$
 - **Cold Archive ($M = \max(0, \lceil (n_{\text{kv}} - S)/B \rceil - W)$ pages/layer)**:
-  - **Pre-RoPE Keys (`K`)**: Inverse-RoPE'd on ingest, optionally `H32`-rotated on unrotated NoPE dimensions $[d_r, d_h)$, quantized per-page per-channel using 3-bit Gaussian Lloyd-Max centroids (`10 x 3b` per `uint32_t`, FP16 mean $\mu_{c,j}$ and std $\sigma_{c,j}$). Forward-RoPE is re-applied on the fly during decode.
+  - **Pre-RoPE Keys (`K`)**: Inverse-RoPE'd on ingest, optionally `H32`-rotated on unrotated NoPE dimensions $[d_r, d_h)$, quantized per-page per-channel using 3-bit Gaussian Lloyd-Max centroids (`10 x 3b` per `uint32_t`, FP16 mean $\mu_{c,j}$ and std $\sigma_{c,j}$). Forward-RoPE is re-applied on the fly during decode, along with **MMSE Cold-K Temperature Equalization** (`cold_k_gain = 1.0172 = 1 / (1 - D_3)` with 3-bit Gaussian Lloyd-Max distortion $D_3 = 0.0169$) applied only to cold dequantized keys in `k_fold_v4_decode_split` and `k_fold_v4_indexed_mqa_tiles` to compensate for quantization variance shrinkage against exact FP16 hot keys.
   - **Values (`V`)**: Optionally `H32`-rotated in 32-dim blocks, quantized per-token per-32-element group using 3-bit (`10 x 3b`) or asymmetric 2-bit (`16 x 2b`, `v2bit=true`) Gaussian Lloyd-Max centroids with a 1-step LSQ scale refinement.
 - **1-Layer Shared Linear Prefill Scratch**:
   - During chunked prefill (`wait_prefill_ingest` -> write new chunk -> `materialize_sparse_prefill` / `materialize_prefill` -> `ingest_prefill` -> engine FP16 prefill attention), only a single layer's linear FP16 `[max_ctx, Hkv, 2, d]` buffer is needed across the entire model.
@@ -37,10 +39,12 @@ where $R_{\text{f16}} = 4 H_{\text{kv}} d$ bytes/token/layer and $A_{\text{layer
 3. **Log-Normal Within-Sub-Block Spread Bonus (`use_spread=true`)**:
    - Each sub-block records its isotropic variance $v_{\text{sb}} = \max(\overline{\|x\|^2} - \|\bar{x}\|^2, 0) / |M_{\text{IR}}|$.
    - Radar adds $\min(\tfrac{1}{2} a^2 \|q_{\text{IR}}\|^2 v_{\text{sb}}, 4.0) / a$ (where $a = \text{attn\_scale}$), preventing high-variance needle pages from being under-scored by their mean.
-4. **Z-Scored Participation-Ratio Budget (`k_fold_v4_select_pages`)**:
+4. **Stage-1.5 Exact Cold-Token + Coherent-Pair Pre-RoPE Refinement (`k_fold_v4_refine_s15`, `s15_k=48`, `s15_pair_weight=0.50`)**:
+   - Before PR selection, when $M > k_{\max}$ and `s15_k > 0`, `k_fold_v4_refine_s15` reranks the top $\min(M, \text{s15\_k})$ Stage-1 radar candidates by scanning their exact dequantized 3-bit pre-RoPE $M_{\text{IR}}$ keys across all 64 tokens per page and computing $\max_{t}\!\left(\max(s_t,\; w_{\text{pair}} (s_t + s_{t+1}))\right)$ (where $w_{\text{pair}} = \text{s15\_pair\_weight}$, default `0.50`). This sharpens retrieval of multi-token needles whose mean sub-block radar score is diluted by surrounding filler tokens.
+5. **Z-Scored Participation-Ratio Budget (`k_fold_v4_select_pages`)**:
    - Top-$K$ page scores are z-scored ($z_r = (s_r - \bar{s}) / \sigma_s$), converted to softmax weights $p_r \propto \exp((z_r - z_0)/\tau)$, and mapped to an adaptive unfold count:
      $$k_{\text{eff}} = \text{clamp}\!\left(\lceil \gamma / \sum_r p_r^2 \rceil,\; k_{\min},\; k_{\max}\right)$$
-5. **Opt-In Systematic PPS Horvitz–Thompson Tail Survey (`ht_tail > 0`)**:
+6. **Opt-In Systematic PPS Horvitz–Thompson Tail Survey (`ht_tail > 0`)**:
    - Draws $r_{\text{tail}} \le 8$ additional distinct unopened pages using deterministic Philox4x32-10 systematic probability-proportional-to-size (PPS) sampling with defensively floored, capped inclusion probabilities $\pi_j \in (0, 1]$, adding logit offset $\delta_j = -\log \pi_j$ during decode.
 
 ---
@@ -69,7 +73,8 @@ is implemented in 5 register-only `__shfl_xor` butterflies (`kvfold::h32`) with 
 
 Only concepts directly implemented in this repository are attributed here:
 
-- **Gaussian Lloyd-Max 3-bit / 2-bit quantization**: J. Max (1960), *"Quantizing for Minimum Distortion"*, IRE Trans. Info. Theory; pre-RoPE Gaussian Lloyd-Max KV codebook formulation as used in PhaseAttn (`phase_q3` / `phase_q2`).
+- **Gaussian Lloyd-Max 3-bit / 2-bit quantization & MMSE Cold-K Temperature Equalization**: J. Max (1960), *"Quantizing for Minimum Distortion"*, IRE Trans. Info. Theory; pre-RoPE Gaussian Lloyd-Max KV codebook (`phase_q3` / `phase_q2`) and MMSE cold-key logit gain $1/(1 - D_3) \approx 1.0172$ from PhaseAttn v6/v7 (`jacksonjp0311-gif/phase-attn`).
+- **Pre-RoPE $M_{\text{IR}}$ radar, Participation-Ratio adaptive budget, and Stage-1.5 exact cold-token + coherent-pair refinement**: inspired by Coherence LLM v1.4 (`project-89/coherence-llm`).
 - **Per-channel Keys / Per-token Values KV layout**: Z. Liu et al. (2024), *KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache*.
 - **Attention sinks + sliding hot window**: G. Xiao et al. (2024), *Efficient Streaming Language Models with Attention Sinks* (StreamingLLM).
 - **Order-32 Hadamard block rotation (`H32`), log-normal sub-block variance radar bonus, and systematic PPS Horvitz–Thompson tail sampling with Philox4x32-10**: inspired by *Flat Inference* (`H32`, log-normal cluster spread, and systematic PPS HT estimators); Philox4x32-10 counter-based PRNG from J. K. Salmon et al. (SC 2011).
