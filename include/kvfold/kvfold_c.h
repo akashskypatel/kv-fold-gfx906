@@ -40,6 +40,9 @@ typedef struct kvfold_config {
     int32_t use_residual;
     float   res_var_scale;
     int32_t sel_stride;
+    int32_t use_sparse_pf;
+    int32_t pf_k;
+    int32_t use_async_ingest;
 } kvfold_config_t;
 
 typedef struct kvfold_layout {
@@ -98,6 +101,20 @@ void kvfold_materialize_prefill(kvfold_handle_t h,
                                 const kvfold_layout_t * lin_layout,
                                 const kvfold_layout_t * hot_layout);
 
+int32_t kvfold_materialize_sparse_prefill(kvfold_handle_t h,
+                                          const void * d_q,
+                                          int32_t q_is_f16,
+                                          void * d_K_lin,
+                                          void * d_V_lin,
+                                          const void * d_K_hot,
+                                          const void * d_V_hot,
+                                          int32_t pbase,
+                                          int32_t nt,
+                                          float attn_scale,
+                                          void * hip_stream,
+                                          const kvfold_layout_t * lin_layout,
+                                          const kvfold_layout_t * hot_layout);
+
 void kvfold_ingest_prefill(kvfold_handle_t h,
                            const void * d_K_lin,
                            const void * d_V_lin,
@@ -108,6 +125,20 @@ void kvfold_ingest_prefill(kvfold_handle_t h,
                            void * hip_stream,
                            const kvfold_layout_t * lin_layout,
                            const kvfold_layout_t * hot_layout);
+
+void kvfold_ingest_prefill_sparse(kvfold_handle_t h,
+                                  const void * d_K_lin,
+                                  const void * d_V_lin,
+                                  void * d_K_hot,
+                                  void * d_V_hot,
+                                  int32_t pbase,
+                                  int32_t nt,
+                                  void * hip_stream,
+                                  const kvfold_layout_t * lin_layout,
+                                  const kvfold_layout_t * hot_layout,
+                                  int32_t sparse_prefix);
+
+void kvfold_wait_prefill_ingest(void * hip_stream);
 
 void kvfold_gather_kv(kvfold_handle_t h,
                       const int32_t * d_positions,

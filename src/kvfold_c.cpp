@@ -36,6 +36,9 @@ static kvfold::Config to_cpp_cfg(const kvfold_config_t * c) {
     out.use_residual     = c->use_residual != 0;
     out.res_var_scale    = c->res_var_scale;
     out.sel_stride       = c->sel_stride;
+    out.use_sparse_pf    = c->use_sparse_pf != 0;
+    out.pf_k             = c->pf_k;
+    out.use_async_ingest = c->use_async_ingest != 0;
     return out;
 }
 
@@ -55,6 +58,9 @@ static kvfold_config_t to_c_cfg(const kvfold::Config & c) {
     out.use_residual     = c.use_residual ? 1 : 0;
     out.res_var_scale    = c.res_var_scale;
     out.sel_stride       = c.sel_stride;
+    out.use_sparse_pf    = c.use_sparse_pf ? 1 : 0;
+    out.pf_k             = c.pf_k;
+    out.use_async_ingest = c.use_async_ingest ? 1 : 0;
     return out;
 }
 
@@ -159,6 +165,34 @@ void kvfold_materialize_prefill(kvfold_handle_t h,
                                  to_cpp_layout(hot_layout));
 }
 
+int32_t kvfold_materialize_sparse_prefill(kvfold_handle_t h,
+                                          const void * d_q,
+                                          int32_t q_is_f16,
+                                          void * d_K_lin,
+                                          void * d_V_lin,
+                                          const void * d_K_hot,
+                                          const void * d_V_hot,
+                                          int32_t pbase,
+                                          int32_t nt,
+                                          float attn_scale,
+                                          void * hip_stream,
+                                          const kvfold_layout_t * lin_layout,
+                                          const kvfold_layout_t * hot_layout) {
+    if (!h) return pbase;
+    return h->inner.materialize_sparse_prefill(d_q,
+                                               q_is_f16 != 0,
+                                               static_cast<__half *>(d_K_lin),
+                                               static_cast<__half *>(d_V_lin),
+                                               static_cast<const __half *>(d_K_hot),
+                                               static_cast<const __half *>(d_V_hot),
+                                               pbase,
+                                               nt,
+                                               attn_scale,
+                                               static_cast<hipStream_t>(hip_stream),
+                                               to_cpp_layout(lin_layout),
+                                               to_cpp_layout(hot_layout));
+}
+
 void kvfold_ingest_prefill(kvfold_handle_t h,
                            const void * d_K_lin,
                            const void * d_V_lin,
@@ -178,7 +212,36 @@ void kvfold_ingest_prefill(kvfold_handle_t h,
                             nt,
                             static_cast<hipStream_t>(hip_stream),
                             to_cpp_layout(lin_layout),
-                            to_cpp_layout(hot_layout));
+                            to_cpp_layout(hot_layout),
+                            -1);
+}
+
+void kvfold_ingest_prefill_sparse(kvfold_handle_t h,
+                                  const void * d_K_lin,
+                                  const void * d_V_lin,
+                                  void * d_K_hot,
+                                  void * d_V_hot,
+                                  int32_t pbase,
+                                  int32_t nt,
+                                  void * hip_stream,
+                                  const kvfold_layout_t * lin_layout,
+                                  const kvfold_layout_t * hot_layout,
+                                  int32_t sparse_prefix) {
+    if (!h) return;
+    h->inner.ingest_prefill(static_cast<const __half *>(d_K_lin),
+                            static_cast<const __half *>(d_V_lin),
+                            static_cast<__half *>(d_K_hot),
+                            static_cast<__half *>(d_V_hot),
+                            pbase,
+                            nt,
+                            static_cast<hipStream_t>(hip_stream),
+                            to_cpp_layout(lin_layout),
+                            to_cpp_layout(hot_layout),
+                            sparse_prefix);
+}
+
+void kvfold_wait_prefill_ingest(void * hip_stream) {
+    kvfold::FoldKvCache::wait_prefill_ingest(static_cast<hipStream_t>(hip_stream));
 }
 
 void kvfold_gather_kv(kvfold_handle_t h,

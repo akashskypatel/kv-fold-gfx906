@@ -63,16 +63,33 @@ Allocate:
 - One shared linear FP16 prefill scratch buffer across all layers: `[max_ctx, n_head_kv, head_dim]` for `K` and `V`.
 
 ### Step 3: Chunked Prefill Loop (Ring Mode)
-For each layer `l` processing prompt chunk `[pbase, pbase + nt)`:
-1. If `pbase > 0`, reconstruct prefix `[0, pbase)` into the shared linear scratch:
+For each layer `l` processing prompt chunk `[pbase, pbase + nt)` (with post-RoPE query `d_q` of shape `[nt, n_head, head_dim]`):
+1. Ensure any async `ingest_prefill` from the previous layer has finished reading the shared scratch:
    ```cpp
-   caches[l].materialize_prefill(d_K_lin, d_V_lin, d_K_hot[l], d_V_hot[l], pbase, stream);
+   kvfold::FoldKvCache::wait_prefill_ingest(stream);
    ```
-2. Write the new chunk's post-RoPE `K` and `V` at `[pbase, pbase + nt)` in `d_K_lin`/`d_V_lin` and run your engine's FP16 prefill attention.
-3. Pack aged-out cold pages and refresh the compact hot ring:
+2. Write the new chunk's post-RoPE `K` and `V` at `[pbase, pbase + nt)` in `d_K_lin` / `d_V_lin`.
+3. If `pbase > 0`, materialize the prefix into `d_K_lin` / `d_V_lin`. Use `materialize_sparse_prefill` for block-sparse prefix compaction (falls back automatically to dense `materialize_prefill` when `use_sparse_pf=false`, `skip_radar=true`, or `M <= pf_k`):
    ```cpp
-   caches[l].ingest_prefill(d_K_lin, d_V_lin, d_K_hot[l], d_V_hot[l], pbase, nt, stream);
+   int pf_pbase = pbase;
+   if (pbase > 0) {
+       pf_pbase = caches[l].materialize_sparse_prefill(
+           d_q, /*q_is_f16=*/false, d_K_lin, d_V_lin, d_K_hot[l], d_V_hot[l],
+           pbase, nt, attn_scale, stream
+       );
+   }
    ```
+4. Launch `ingest_prefill` **before** prefill attention so cold-page packing overlaps with attention on the per-device side HIP stream (`use_async_ingest=true`):
+   ```cpp
+   caches[l].ingest_prefill(
+       d_K_lin, d_V_lin, d_K_hot[l], d_V_hot[l], pbase, nt, stream,
+       kvfold::Layout{}, kvfold::Layout{},
+       (pf_pbase < pbase) ? pf_pbase : -1
+   );
+   ```
+5. Run your engine's FP16 prefill attention over `d_K_lin` / `d_V_lin` with effective prefix length `pf_pbase` (total keys `pf_pbase + nt`).
+
+*(Runtime overrides via `apply_env_overrides`: `PF_SPARSE=0|1`, `PF_K=8..128`, `ASYNC_INGEST=0|1`.)*
 
 ### Step 4: Single-Token Decode Loop
 1. Write the new token's post-RoPE `K` and `V` into `d_K_hot[l]` / `d_V_hot[l]` at slot `kvfold::hot_slot(pos, cfg.sink_tokens)`.
@@ -104,6 +121,6 @@ If your KV slabs are interleaved (`[slot, 2, Hkv, d]`) or head-major (`[Hkv, slo
 Include `<kvfold/kvfold_c.h>` from C, Rust (`bindgen`), Zig, or Python (`ctypes`):
 - `kvfold_create()` / `kvfold_destroy()`
 - `kvfold_default_config()` / `kvfold_apply_env_overrides()`
-- `kvfold_init()`, `kvfold_ingest()`, `kvfold_materialize_prefill()`, `kvfold_ingest_prefill()`, `kvfold_decode_attn()`, `kvfold_gather_kv()`, `kvfold_indexed_mqa_decode()`, `kvfold_reset()`.
+- `kvfold_init()`, `kvfold_ingest()`, `kvfold_materialize_prefill()`, `kvfold_materialize_sparse_prefill()`, `kvfold_ingest_prefill()`, `kvfold_ingest_prefill_sparse()`, `kvfold_wait_prefill_ingest()`, `kvfold_decode_attn()`, `kvfold_gather_kv()`, `kvfold_indexed_mqa_decode()`, `kvfold_reset()`.
 
 All FP16 device pointers and `hipStream_t` are passed as `void*` / `const void*` so C callers do not need ROCm C++ headers.

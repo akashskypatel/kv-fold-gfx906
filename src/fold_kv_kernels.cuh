@@ -130,7 +130,7 @@ __global__ void __launch_bounds__(256) k_fold_v4_pack_batch(
     Strides st,
     int Hkv, int d, int rope_dims, int S, int start_ci, int hot_ring_mask,
     size_t kv_rs, size_t kv_hs, int skip_radar, int v2bit,
-    int h32_k_start, int use_h32, float inv_n_ir
+    int h32_k_start, int use_h32, float inv_n_ir, int src_pos_bias = 0
 ) {
     const int ci      = start_ci + blockIdx.x;
     const int h       = blockIdx.y;
@@ -174,7 +174,7 @@ __global__ void __launch_bounds__(256) k_fold_v4_pack_batch(
 
         for (int r = 0; r < SUBBLOCK_TOK; ++r) {
             const int pos  = base_pos + r;
-            const int slot = (hot_ring_mask && pos >= S) ? (S + ((pos - S) & hot_ring_mask)) : pos;
+            const int slot = (hot_ring_mask && pos >= S) ? (S + ((pos - S) & hot_ring_mask)) : (pos + src_pos_bias);
             const float val = (t < d) ? __half2float(d_K[(size_t) slot * kv_rs + (size_t) h * kv_hs + t]) : 0.0f;
             if (t < d) s_row[t] = val;
             __syncthreads();
@@ -265,7 +265,7 @@ __global__ void __launch_bounds__(256) k_fold_v4_pack_batch(
         }
         for (int r = 0; r < SUBBLOCK_TOK; ++r) {
             const int pos  = base_pos + r;
-            const int slot = (hot_ring_mask && pos >= S) ? (S + ((pos - S) & hot_ring_mask)) : pos;
+            const int slot = (hot_ring_mask && pos >= S) ? (S + ((pos - S) & hot_ring_mask)) : (pos + src_pos_bias);
             const float val = (t < d) ? __half2float(d_K[(size_t) slot * kv_rs + (size_t) h * kv_hs + t]) : 0.0f;
             if (t < d) s_row[t] = val;
             __syncthreads();
@@ -304,7 +304,7 @@ __global__ void __launch_bounds__(256) k_fold_v4_pack_batch(
         // 2b. Per-token per-32-group H32-rotated V codes (mean-centered Gaussian Lloyd-Max + 1-step LSQ scale)
         for (int r = 0; r < SUBBLOCK_TOK; ++r) {
             const int pos  = base_pos + r;
-            const int slot = (hot_ring_mask && pos >= S) ? (S + ((pos - S) & hot_ring_mask)) : pos;
+            const int slot = (hot_ring_mask && pos >= S) ? (S + ((pos - S) & hot_ring_mask)) : (pos + src_pos_bias);
             const float val_raw = (t < d) ? __half2float(d_V[(size_t) slot * kv_rs + (size_t) h * kv_hs + t]) : 0.0f;
             v_page_sum += val_raw;
             const float val   = (use_h32 && t < d) ? h32(val_raw, t & 31) : val_raw;
@@ -376,11 +376,13 @@ __global__ void __launch_bounds__(256) k_fold_v4_unpack_cold(
     __half         * __restrict__ d_V_lin,
     Strides st,
     int Hkv, int d, int rope_dims, int S,
-    size_t lin_rs, size_t lin_hs, int v2bit, int h32_k_start, int use_h32
+    size_t lin_rs, size_t lin_hs, int v2bit, int h32_k_start, int use_h32,
+    const int32_t * __restrict__ d_sel_pages = nullptr, int sel_stride = 0
 ) {
-    const int ci      = blockIdx.x;
-    const int h       = blockIdx.y;
-    const int t       = threadIdx.x;
+    const int out_slot = blockIdx.x;
+    const int h        = blockIdx.y;
+    const int ci       = d_sel_pages ? d_sel_pages[(size_t) h * sel_stride + out_slot] : out_slot;
+    const int t        = threadIdx.x;
     const int half    = rope_dims >> 1;
     const int words   = kivi3_words(d);
     const int v_words = v2bit ? v2_words(d) : words;
@@ -418,8 +420,9 @@ __global__ void __launch_bounds__(256) k_fold_v4_unpack_cold(
 
     float sn = 0.0f, cs = 1.0f;
     for (int tok = 0; tok < CHUNK_SIZE; ++tok) {
-        const int pos = S + ci * CHUNK_SIZE + tok;
-        const size_t dst = (size_t) pos * lin_rs + (size_t) h * lin_hs + t;
+        const int pos     = S + ci * CHUNK_SIZE + tok;
+        const int dst_pos = S + out_slot * CHUNK_SIZE + tok;
+        const size_t dst  = (size_t) dst_pos * lin_rs + (size_t) h * lin_hs + t;
         if ((tok & 15) == 0 && t < rope_dims) {
             sincosf((float) pos * freq, &sn, &cs);
         }
@@ -477,19 +480,38 @@ __global__ void __launch_bounds__(256) k_fold_v4_copy_hot_to_lin(
     __half       * __restrict__ d_K_lin,
     __half       * __restrict__ d_V_lin,
     int Hkv, int d, int S, int cold_end, int n_hot,
-    size_t hot_rs, size_t hot_hs, size_t lin_rs, size_t lin_hs
+    size_t hot_rs, size_t hot_hs, size_t lin_rs, size_t lin_hs,
+    int dst_tail_base = -1
 ) {
     const int idx = blockIdx.x;
     const int h   = blockIdx.y;
     const int t   = threadIdx.x;
     if (idx >= n_hot || t >= d) return;
 
-    const int pos  = (idx < S) ? idx : (cold_end + (idx - S));
-    const int slot = hot_slot(pos, S);
-    const size_t src = (size_t) slot * hot_rs + (size_t) h * hot_hs + t;
-    const size_t dst = (size_t) pos  * lin_rs + (size_t) h * lin_hs + t;
+    const int pos     = (idx < S) ? idx : (cold_end + (idx - S));
+    const int dst_pos = (idx < S) ? idx : ((dst_tail_base >= 0 ? dst_tail_base : cold_end) + (idx - S));
+    const int slot    = hot_slot(pos, S);
+    const size_t src  = (size_t) slot    * hot_rs + (size_t) h * hot_hs + t;
+    const size_t dst  = (size_t) dst_pos * lin_rs + (size_t) h * lin_hs + t;
     d_K_lin[dst] = d_K_hot[src];
     d_V_lin[dst] = d_V_hot[src];
+}
+
+__global__ void __launch_bounds__(256) k_fold_v4_copy_lin_to_lin(
+    __half * __restrict__ d_K_lin,
+    __half * __restrict__ d_V_lin,
+    int Hkv, int d, int src_start, int dst_start, int count,
+    size_t lin_rs, size_t lin_hs
+) {
+    const int i = blockIdx.x;
+    const int h = blockIdx.y;
+    const int t = threadIdx.x;
+    if (i >= count || t >= d) return;
+
+    const size_t src = (size_t) (src_start + i) * lin_rs + (size_t) h * lin_hs + t;
+    const size_t dst = (size_t) (dst_start + i) * lin_rs + (size_t) h * lin_hs + t;
+    d_K_lin[dst] = d_K_lin[src];
+    d_V_lin[dst] = d_V_lin[src];
 }
 
 __global__ void __launch_bounds__(256) k_fold_v4_copy_lin_to_hot(
@@ -940,6 +962,254 @@ __global__ void __launch_bounds__(256) k_fold_v4_select_pages(
             }
         }
         d_k_eff[h] = total_sel;
+    }
+}
+
+// ============================================================================
+// 5b. Block-Sparse Prefill Radar (chunk query pooling -> sdot4 -> top-pf_k)
+// ============================================================================
+__global__ void __launch_bounds__(256) k_fold_v4_prep_q_prefill(
+    const void  * __restrict__ d_q,             // [nt, H, d] post-RoPE (FP32 or FP16)
+    const float * __restrict__ d_rope_freq,     // [rope_dims/2]
+    const float * __restrict__ d_ir_mask,       // [d]
+    int8_t      * __restrict__ d_pf_q_ir_i8,    // [Hkv, n_qgroups, G, d]
+    float       * __restrict__ d_pf_q_ir_scale, // [Hkv, n_qgroups, G]
+    float       * __restrict__ d_pf_q_ir_nrm2,  // [Hkv, n_qgroups, G]
+    int H, int G, int d, int rope_dims, int pbase, int nt, int n_qgroups, int q_is_f16
+) {
+    const int b    = blockIdx.x;
+    const int g    = blockIdx.y;
+    const int h    = blockIdx.z;
+    const int t    = threadIdx.x;
+    const int qh   = h * G + g;
+    const int half = rope_dims >> 1;
+    const int ri   = (t < half) ? t : (t - half);
+
+    const int t0  = (b * nt) / n_qgroups;
+    const int t1  = ((b + 1) * nt) / n_qgroups;
+    const int cnt = max(1, t1 - t0);
+
+    __shared__ float s_q[MAX_D];
+    __shared__ float s_red[4];
+
+    float dsn = 0.0f, dcs = 1.0f, freq = 0.0f;
+    if (t < rope_dims) {
+        freq = d_rope_freq[ri];
+        sincosf(freq, &dsn, &dcs);
+    }
+
+    float sn = 0.0f, cs = 1.0f;
+    float q_sum = 0.0f;
+    const float  * q_f32 = reinterpret_cast<const float  *>(d_q);
+    const __half * q_f16 = reinterpret_cast<const __half *>(d_q);
+
+    for (int tok = t0; tok < t1; ++tok) {
+        if (((tok - t0) & 15) == 0 && t < rope_dims) {
+            sincosf((float) (pbase + tok) * freq, &sn, &cs);
+        }
+        const size_t q_off = ((size_t) tok * H + qh) * d + t;
+        const float q_post = (t < d) ? (q_is_f16 ? __half2float(q_f16[q_off]) : q_f32[q_off]) : 0.0f;
+        if (t < d) s_q[t] = q_post;
+        __syncthreads();
+
+        float q_pre = q_post;
+        if (t < rope_dims) {
+            const float y0 = s_q[ri];
+            const float y1 = s_q[ri + half];
+            q_pre = (t < half) ? (y0 * cs + y1 * sn) : (-y0 * sn + y1 * cs);
+            const float ncs = cs * dcs - sn * dsn;
+            const float nsn = sn * dcs + cs * dsn;
+            cs = ncs;
+            sn = nsn;
+        }
+        q_sum += q_pre;
+        __syncthreads();
+    }
+
+    const float q_ir      = (t < d) ? ((q_sum / (float) cnt) * d_ir_mask[t]) : 0.0f;
+    const float q_amax    = block_max256(fabsf(q_ir), s_red);
+    const float q_ir_nrm2 = block_sum256(q_ir * q_ir, s_red);
+    const float q_sc      = fmaxf(q_amax, 1e-6f) / 127.0f;
+
+    if (t < d) {
+        const size_t qg_idx = (size_t) (h * n_qgroups + b) * G + g;
+        int qv = __float2int_rn(q_ir / q_sc);
+        qv = max(-127, min(127, qv));
+        d_pf_q_ir_i8[qg_idx * d + t] = (int8_t) qv;
+        if (t == 0) {
+            d_pf_q_ir_scale[qg_idx] = q_sc;
+            if (d_pf_q_ir_nrm2) d_pf_q_ir_nrm2[qg_idx] = q_ir_nrm2;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) k_fold_v4_score_pages_prefill(
+    const int8_t * __restrict__ d_pf_q_ir_i8,    // [Hkv, n_qgroups, G, d]
+    const float  * __restrict__ d_pf_q_ir_scale, // [Hkv, n_qgroups, G]
+    const float  * __restrict__ d_pf_q_ir_nrm2,  // [Hkv, n_qgroups, G]
+    const int8_t * __restrict__ d_c_cent_i8,     // [Hkv, max_chunks, 4, d]
+    const float  * __restrict__ d_c_scale,       // [Hkv, max_chunks, 4]
+    const float  * __restrict__ d_c_spread,      // [Hkv, max_chunks, 4] (nullable)
+    float        * __restrict__ d_page_scores,   // [Hkv, max_chunks]
+    Strides st,
+    int G, int d, int M, int n_qgroups, float attn_scale
+) {
+    const int h     = blockIdx.y;
+    const int tid   = threadIdx.x;
+    const int wave  = tid >> 6;
+    const int lane  = tid & 63;
+    const int ci    = blockIdx.x * 4 + wave;
+    const int n_i32 = d >> 2;
+
+    __shared__ int32_t s_q4[MAX_G][64];
+    __shared__ float   s_qsc[MAX_G];
+    __shared__ float   s_qnrm2[MAX_G];
+
+    const int total_q4 = G * n_i32;
+    const int8_t * c_page_i8  = (ci < M) ? (d_c_cent_i8 + (size_t) h * st.c_cent_i8 + (size_t) ci * SUBBLOCKS * d) : nullptr;
+    const float  * c_page_sc  = (ci < M) ? (d_c_scale   + (size_t) h * st.c_scale   + (size_t) ci * SUBBLOCKS) : nullptr;
+    const float  * c_page_var = (ci < M && d_c_spread) ? (d_c_spread + (size_t) h * st.c_scale + (size_t) ci * SUBBLOCKS) : nullptr;
+    const float    a2         = attn_scale * attn_scale;
+    const float    inv_a      = (attn_scale > 1e-7f) ? (1.0f / attn_scale) : 0.0f;
+
+    float best = -INFINITY;
+
+    for (int b = 0; b < n_qgroups; ++b) {
+        const size_t qg_base = (size_t) (h * n_qgroups + b) * G;
+        const int32_t * q4_base = reinterpret_cast<const int32_t *>(d_pf_q_ir_i8 + qg_base * d);
+        for (int idx = tid; idx < total_q4; idx += blockDim.x) {
+            const int g = idx / n_i32;
+            const int j = idx - g * n_i32;
+            s_q4[g][j] = q4_base[idx];
+        }
+        if (tid < G) {
+            s_qsc[tid]   = d_pf_q_ir_scale[qg_base + tid];
+            s_qnrm2[tid] = d_pf_q_ir_nrm2 ? d_pf_q_ir_nrm2[qg_base + tid] : 0.0f;
+        }
+        __syncthreads();
+
+        if (ci < M) {
+            if (n_i32 <= 32) {
+                const int half_sb = lane >> 5;
+                const int lane32  = lane & 31;
+#pragma unroll
+                for (int sb_base = 0; sb_base < SUBBLOCKS; sb_base += 2) {
+                    const int sb = sb_base + half_sb;
+                    const int32_t * c4_ptr = reinterpret_cast<const int32_t *>(c_page_i8 + (size_t) sb * d);
+                    const int32_t c4   = (lane32 < n_i32) ? c4_ptr[lane32] : 0;
+                    const float   csc  = c_page_sc[sb];
+                    const float   cvar = c_page_var ? c_page_var[sb] : 0.0f;
+                    for (int g = 0; g < G; ++g) {
+                        int32_t acc = (lane32 < n_i32) ? sdot4(c4, s_q4[g][lane32], 0) : 0;
+                        acc = sum32_i32(acc);
+                        float sc = (float) acc * s_qsc[g] * csc;
+                        if (cvar > 0.0f) {
+                            const float sig2 = a2 * s_qnrm2[g] * cvar;
+                            sc += fminf(0.5f * sig2, 4.0f) * inv_a;
+                        }
+                        best = fmaxf(best, sc);
+                    }
+                }
+            } else {
+#pragma unroll
+                for (int sb = 0; sb < SUBBLOCKS; ++sb) {
+                    const int32_t * c4_ptr = reinterpret_cast<const int32_t *>(c_page_i8 + (size_t) sb * d);
+                    const int32_t c4   = (lane < n_i32) ? c4_ptr[lane] : 0;
+                    const float   csc  = c_page_sc[sb];
+                    const float   cvar = c_page_var ? c_page_var[sb] : 0.0f;
+                    for (int g = 0; g < G; ++g) {
+                        int32_t acc = (lane < n_i32) ? sdot4(c4, s_q4[g][lane], 0) : 0;
+                        acc = sum64_i32(acc);
+                        float sc = (float) acc * s_qsc[g] * csc;
+                        if (cvar > 0.0f) {
+                            const float sig2 = a2 * s_qnrm2[g] * cvar;
+                            sc += fminf(0.5f * sig2, 4.0f) * inv_a;
+                        }
+                        best = fmaxf(best, sc);
+                    }
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (ci < M) {
+        if (n_i32 <= 32) best = fmaxf(best, __shfl_xor(best, 32, 64));
+        if (lane == 0) {
+            d_page_scores[(size_t) h * st.page_sc + ci] = best;
+        }
+    }
+}
+
+__global__ void __launch_bounds__(256) k_fold_v4_select_pages_prefill(
+    float   * __restrict__ d_page_scores,  // [Hkv, max_chunks] (clobbered in-place)
+    int32_t * __restrict__ d_pf_sel_pages, // [Hkv, MAX_PF_K]
+    size_t page_sc_stride, int M, int k_pf
+) {
+    const int h    = blockIdx.x;
+    const int tid  = threadIdx.x;
+    const int wave = tid >> 6;
+    const int lane = tid & 63;
+    float * scores = d_page_scores + (size_t) h * page_sc_stride;
+    const int K    = min(M, min(k_pf, MAX_PF_K));
+
+    __shared__ float   s_wval[4];
+    __shared__ int32_t s_widx[4];
+    __shared__ int32_t s_sel[MAX_PF_K];
+
+    for (int r = 0; r < K; ++r) {
+        float   best_v = -INFINITY;
+        int32_t best_i = -1;
+        for (int ci = tid; ci < M; ci += blockDim.x) {
+            const float v = scores[ci];
+            if (v > best_v) {
+                best_v = v;
+                best_i = ci;
+            }
+        }
+#pragma unroll
+        for (int off = 32; off > 0; off >>= 1) {
+            const float   ov = __shfl_xor(best_v, off, 64);
+            const int32_t oi = __shfl_xor(best_i, off, 64);
+            if (ov > best_v || (ov == best_v && oi >= 0 && (best_i < 0 || oi < best_i))) {
+                best_v = ov;
+                best_i = oi;
+            }
+        }
+        if (lane == 0) {
+            s_wval[wave] = best_v;
+            s_widx[wave] = best_i;
+        }
+        __syncthreads();
+
+        if (tid == 0) {
+            float   gv = s_wval[0];
+            int32_t gi = s_widx[0];
+            for (int w = 1; w < 4; ++w) {
+                if (s_wval[w] > gv || (s_wval[w] == gv && s_widx[w] >= 0 && (gi < 0 || s_widx[w] < gi))) {
+                    gv = s_wval[w];
+                    gi = s_widx[w];
+                }
+            }
+            s_sel[r] = (gi >= 0) ? gi : 0;
+            if (gi >= 0) scores[gi] = -INFINITY;
+        }
+        __syncthreads();
+    }
+
+    if (tid == 0) {
+        // Insertion sort ascending so cold pages are unpacked in chronological order
+        for (int i = 1; i < K; ++i) {
+            const int32_t key = s_sel[i];
+            int j = i - 1;
+            while (j >= 0 && s_sel[j] > key) {
+                s_sel[j + 1] = s_sel[j];
+                --j;
+            }
+            s_sel[j + 1] = key;
+        }
+        int32_t * out = d_pf_sel_pages + (size_t) h * MAX_PF_K;
+        for (int i = 0; i < K; ++i) out[i] = s_sel[i];
     }
 }
 

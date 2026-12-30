@@ -20,6 +20,8 @@ static constexpr int FOLD_V_GROUP_SIZE = kvfold::V_GROUP_SIZE;
 static constexpr int FOLD_MAX_D        = kvfold::MAX_D;
 static constexpr int FOLD_MAX_G        = kvfold::MAX_G;
 static constexpr int FOLD_MAX_K        = kvfold::MAX_K;
+static constexpr int FOLD_PF_QGROUPS   = kvfold::PF_QGROUPS;
+static constexpr int FOLD_MAX_PF_K     = kvfold::MAX_PF_K;
 static constexpr int FOLD_RES_SPLITS   = kvfold::RES_SPLITS;
 static constexpr int FOLD_HOT_SINK_CAP = kvfold::HOT_SINK_CAP;
 static constexpr int FOLD_HOT_RING_LEN = kvfold::HOT_RING_LEN;
@@ -168,11 +170,26 @@ public:
         inner_.materialize_prefill(d_K_lin, d_V_lin, d_K_hot, d_V_hot, pbase, stream, lin_layout, hot_layout);
     }
 
+    int materialize_sparse_prefill(const void * d_q, bool q_is_f16,
+                                   __half * d_K_lin, __half * d_V_lin,
+                                   const __half * d_K_hot, const __half * d_V_hot,
+                                   int pbase, int nt, float attn_scale, hipStream_t stream,
+                                   FoldKvLayout lin_layout = {}, FoldKvLayout hot_layout = {}) {
+        return inner_.materialize_sparse_prefill(d_q, q_is_f16, d_K_lin, d_V_lin, d_K_hot, d_V_hot,
+                                                 pbase, nt, attn_scale, stream, lin_layout, hot_layout);
+    }
+
     void ingest_prefill(const __half * d_K_lin, const __half * d_V_lin,
                         __half * d_K_hot, __half * d_V_hot,
                         int pbase, int nt, hipStream_t stream,
-                        FoldKvLayout lin_layout = {}, FoldKvLayout hot_layout = {}) {
-        inner_.ingest_prefill(d_K_lin, d_V_lin, d_K_hot, d_V_hot, pbase, nt, stream, lin_layout, hot_layout);
+                        FoldKvLayout lin_layout = {}, FoldKvLayout hot_layout = {},
+                        int sparse_prefix = -1) {
+        inner_.ingest_prefill(d_K_lin, d_V_lin, d_K_hot, d_V_hot, pbase, nt, stream,
+                              lin_layout, hot_layout, sparse_prefix);
+    }
+
+    static void wait_prefill_ingest(hipStream_t stream) {
+        kvfold::FoldKvCache::wait_prefill_ingest(stream);
     }
 
     void gather_kv(const int32_t * d_positions, int n_pos,

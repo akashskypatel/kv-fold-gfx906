@@ -115,6 +115,7 @@ int main() {
 
     for (int pbase = 0; pbase < total_tok; pbase += chunk_sz) {
         const int nt = std::min(chunk_sz, total_tok - pbase);
+        FoldKvCache::wait_prefill_ingest(nullptr);
         // Zero linear scratch before each chunk to prove materialize_prefill reconstructs prefix
         CK(hipMemset(d_K_lin, 0, full_elems * sizeof(__half)));
         CK(hipMemset(d_V_lin, 0, full_elems * sizeof(__half)));
@@ -133,17 +134,68 @@ int main() {
     }
     CK(hipDeviceSynchronize());
 
-    std::vector<float> o_lin((size_t) n_head * d), o_ring((size_t) n_head * d);
-    CK(hipMemcpy(o_lin.data(),  d_out_lin,  o_lin.size()  * sizeof(float), hipMemcpyDeviceToHost));
-    CK(hipMemcpy(o_ring.data(), d_out_ring, o_ring.size() * sizeof(float), hipMemcpyDeviceToHost));
+    // 2b. Ring-mode block-sparse prefill + async side-stream ingest (pf_k = 8 triggers compaction)
+    Config sp_cfg{};
+    sp_cfg.use_sparse_pf    = true;
+    sp_cfg.pf_k             = 8;
+    sp_cfg.use_async_ingest = true;
+    FoldKvCache sparse_cache;
+    if (!sparse_cache.init(geom, sp_cfg)) { fprintf(stderr, "FAIL sparse init\n"); return 1; }
 
-    double err2 = 0.0, ref2 = 0.0;
-    for (size_t i = 0; i < o_lin.size(); ++i) {
-        const double diff = (double) o_ring[i] - (double) o_lin[i];
-        err2 += diff * diff;
-        ref2 += (double) o_lin[i] * o_lin[i];
+    float * d_q_chunk = nullptr;
+    float * d_out_sparse = nullptr;
+    CK(hipMalloc(&d_q_chunk, (size_t) chunk_sz * n_head * d * sizeof(float)));
+    CK(hipMalloc(&d_out_sparse, (size_t) n_head * d * sizeof(float)));
+    std::vector<float> h_q_chunk((size_t) chunk_sz * n_head * d);
+    for (int t = 0; t < chunk_sz; ++t) {
+        std::copy(h_q.begin(), h_q.end(), h_q_chunk.begin() + (size_t) t * n_head * d);
     }
-    const double rel_l2 = sqrt(err2 / std::max(ref2, 1e-12));
+    CK(hipMemcpy(d_q_chunk, h_q_chunk.data(), h_q_chunk.size() * sizeof(float), hipMemcpyHostToDevice));
+
+    int sparse_hits = 0;
+    for (int pbase = 0; pbase < total_tok; pbase += chunk_sz) {
+        const int nt = std::min(chunk_sz, total_tok - pbase);
+        FoldKvCache::wait_prefill_ingest(nullptr);
+        CK(hipMemset(d_K_lin, 0, full_elems * sizeof(__half)));
+        CK(hipMemset(d_V_lin, 0, full_elems * sizeof(__half)));
+        const size_t off = (size_t) pbase * n_head_kv * d;
+        const size_t cnt = (size_t) nt * n_head_kv * d;
+        CK(hipMemcpy(d_K_lin + off, d_K_full + off, cnt * sizeof(__half), hipMemcpyDeviceToDevice));
+        CK(hipMemcpy(d_V_lin + off, d_V_full + off, cnt * sizeof(__half), hipMemcpyDeviceToDevice));
+        int pf_pbase = pbase;
+        if (pbase > 0) {
+            pf_pbase = sparse_cache.materialize_sparse_prefill(
+                d_q_chunk, false, d_K_lin, d_V_lin, d_K_hot, d_V_hot,
+                pbase, nt, scale, nullptr);
+            if (pf_pbase < pbase) ++sparse_hits;
+        }
+        sparse_cache.ingest_prefill(d_K_lin, d_V_lin, d_K_hot, d_V_hot, pbase, nt, nullptr,
+                                    {}, {}, (pf_pbase < pbase) ? pf_pbase : -1);
+    }
+    if (sparse_hits == 0) {
+        fprintf(stderr, "FAIL block-sparse prefill never triggered compaction\n");
+        return 1;
+    }
+    if (!sparse_cache.decode_attn(d_q, d_K_hot, d_V_hot, nullptr, d_out_sparse, total_tok, scale, nullptr, /*is_ring=*/true)) {
+        fprintf(stderr, "FAIL sparse decode_attn\n"); return 1;
+    }
+    CK(hipDeviceSynchronize());
+
+    std::vector<float> o_lin((size_t) n_head * d), o_ring((size_t) n_head * d), o_sparse((size_t) n_head * d);
+    CK(hipMemcpy(o_lin.data(),    d_out_lin,    o_lin.size()    * sizeof(float), hipMemcpyDeviceToHost));
+    CK(hipMemcpy(o_ring.data(),   d_out_ring,   o_ring.size()   * sizeof(float), hipMemcpyDeviceToHost));
+    CK(hipMemcpy(o_sparse.data(), d_out_sparse, o_sparse.size() * sizeof(float), hipMemcpyDeviceToHost));
+
+    double err2 = 0.0, sp_err2 = 0.0, ref2 = 0.0;
+    for (size_t i = 0; i < o_lin.size(); ++i) {
+        const double diff    = (double) o_ring[i]   - (double) o_lin[i];
+        const double sp_diff = (double) o_sparse[i] - (double) o_lin[i];
+        err2    += diff * diff;
+        sp_err2 += sp_diff * sp_diff;
+        ref2    += (double) o_lin[i] * o_lin[i];
+    }
+    const double rel_l2    = sqrt(err2    / std::max(ref2, 1e-12));
+    const double sp_rel_l2 = sqrt(sp_err2 / std::max(ref2, 1e-12));
 
     // 3. Test reset() and re-ingest
     const int chunks_before = ring_cache.packed_chunks();
@@ -162,14 +214,16 @@ int main() {
     CK(hipFree(d_K_full)); CK(hipFree(d_V_full));
     CK(hipFree(d_K_lin));  CK(hipFree(d_V_lin));
     CK(hipFree(d_K_hot));  CK(hipFree(d_V_hot));
-    CK(hipFree(d_q));      CK(hipFree(d_out_lin)); CK(hipFree(d_out_ring));
+    CK(hipFree(d_q));      CK(hipFree(d_q_chunk));
+    CK(hipFree(d_out_lin)); CK(hipFree(d_out_ring)); CK(hipFree(d_out_sparse));
 
     // Ring vs linear uses identical hot tail and cold pages (minor calibration mu difference
     // because first chunk calibrates on fewer pages than full-sequence ingest).
-    if (rel_l2 > 0.05) {
-        fprintf(stderr, "FAIL ring vs linear prefill: rel_l2=%.5f\n", rel_l2);
+    if (rel_l2 > 0.05 || sp_rel_l2 > 0.05) {
+        fprintf(stderr, "FAIL ring vs linear prefill: rel_l2=%.5f, sp_rel_l2=%.5f\n", rel_l2, sp_rel_l2);
         return 1;
     }
-    printf("PASS ring prefill wraparound & reset (chunks=%d, rel_l2=%.5f)\n", chunks_before, rel_l2);
+    printf("PASS ring prefill wraparound, sparse compaction (%d hits) & reset (chunks=%d, rel_l2=%.5f, sp_rel_l2=%.5f)\n",
+           sparse_hits, chunks_before, rel_l2, sp_rel_l2);
     return 0;
 }

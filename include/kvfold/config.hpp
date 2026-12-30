@@ -38,6 +38,9 @@ struct Config {
     bool  use_residual     = false;        // opt-in zero-drop value moment residual
     float res_var_scale    = 0.0f;         // diagonal key variance weight in residual [0..1]
     int   sel_stride       = 1;            // periodic radar reuse stride (1..16)
+    bool  use_sparse_pf    = true;         // block-sparse prefill compaction via M_IR INT8 radar
+    int   pf_k             = 48;           // top-k cold pages materialized per KV head in sparse prefill [8..MAX_PF_K]
+    bool  use_async_ingest = true;         // overlap ingest_prefill on per-device side HIP stream
 };
 
 // Strided memory descriptor for caller-owned FP16 KV slabs (token-major, head-major, or interleaved).
@@ -99,6 +102,15 @@ inline void apply_env_overrides(Config & cfg, const char * prefix = "KVFOLD_") {
     if (const char * e = get("STRIDE")) {
         cfg.sel_stride = std::max(1, std::min(16, std::atoi(e)));
     }
+    if (const char * e = get("PF_SPARSE")) {
+        cfg.use_sparse_pf = (std::atoi(e) != 0);
+    }
+    if (const char * e = get("PF_K")) {
+        cfg.pf_k = std::max(8, std::min(MAX_PF_K, std::atoi(e)));
+    }
+    if (const char * e = get("ASYNC_INGEST")) {
+        cfg.use_async_ingest = (std::atoi(e) != 0);
+    }
 }
 
 // Exact per-layer archive + radar scratch estimate (excluding caller-owned hot ring & prefill scratch).
@@ -136,7 +148,9 @@ inline size_t estimate_layer_archive_bytes(const Geometry & geom, const Config &
                 max_chunks * sizeof(float) +
                 MAX_K * (sizeof(int32_t) + sizeof(float)) +
                 sizeof(int32_t) +
-                max_splits * G * (D + 2) * sizeof(float)
+                max_splits * G * (D + 2) * sizeof(float) +
+                PF_QGROUPS * G * (D * sizeof(int8_t) + 2 * sizeof(float)) +
+                MAX_PF_K * sizeof(int32_t)
             );
         per_layer += radar;
     }

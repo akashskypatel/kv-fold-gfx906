@@ -21,7 +21,8 @@ int main(void) {
     geom.rope_base = 10000000.0f;
 
     kvfold_config_t cfg = kvfold_default_config();
-    if (cfg.k_min != 8 || cfg.k_max != 16 || cfg.use_h32 != 1 || cfg.use_spread != 1) {
+    if (cfg.k_min != 8 || cfg.k_max != 16 || cfg.use_h32 != 1 || cfg.use_spread != 1 ||
+        cfg.use_sparse_pf != 1 || cfg.pf_k != 48 || cfg.use_async_ingest != 1) {
         fprintf(stderr, "FAIL: unexpected kvfold_default_config values\n");
         return 1;
     }
@@ -52,6 +53,7 @@ int main(void) {
         return 1;
     }
 
+    kvfold_wait_prefill_ingest(NULL);
     kvfold_reset(h);
     kvfold_destroy(h);
     printf("PASS C11 ABI smoke test (layer_bytes=%zu, est_16L=%zu)\n", alloc_b, est);
