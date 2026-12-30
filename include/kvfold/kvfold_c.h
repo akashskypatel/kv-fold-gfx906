@@ -46,6 +46,9 @@ typedef struct kvfold_config {
     float   cold_k_gain;
     int32_t s15_k;
     float   s15_pair_blend;
+    int32_t use_slim_pf;
+    float   slim_keep_ratio;
+    int32_t slim_start_layer;
 } kvfold_config_t;
 
 typedef struct kvfold_layout {
@@ -155,6 +158,35 @@ void kvfold_gather_kv(kvfold_handle_t h,
                       int32_t is_ring,
                       const kvfold_layout_t * hot_layout);
 
+void kvfold_pack_pages_range(kvfold_handle_t h,
+                             const void * d_K_ring,
+                             const void * d_V_ring,
+                             int32_t start_pos,
+                             int32_t n_rows,
+                             int32_t ring_offset,
+                             void * hip_stream,
+                             const kvfold_layout_t * layout);
+
+void kvfold_unpack_pages_range(kvfold_handle_t h,
+                               void * d_K_dst,
+                               void * d_V_dst,
+                               int32_t start_pos,
+                               int32_t n_rows,
+                               void * hip_stream,
+                               const kvfold_layout_t * layout);
+
+void kvfold_unpack_qsa_blocks(kvfold_handle_t h,
+                              void * d_K_cache,
+                              void * d_V_cache,
+                              const int32_t * d_st,
+                              const int32_t * d_miss,
+                              int32_t MM,
+                              int32_t Wb,
+                              int32_t P,
+                              int32_t max_blocks,
+                              void * hip_stream,
+                              const kvfold_layout_t * layout);
+
 int32_t kvfold_indexed_mqa_decode(kvfold_handle_t h,
                                   const float * d_q,
                                   const int32_t * d_positions,
@@ -182,6 +214,34 @@ int32_t kvfold_decode_attn(kvfold_handle_t h,
                            int32_t is_ring,
                            const kvfold_layout_t * layout,
                            const float * d_sink);
+
+/* Variant of kvfold_decode_attn with optional relative-position bias table [n_head, rel_ext]. */
+int32_t kvfold_decode_attn_rel(kvfold_handle_t h,
+                               const float * d_q,
+                               const void * d_K,
+                               const void * d_V,
+                               const float * d_gate,
+                               float * d_out,
+                               int32_t n_kv,
+                               float attn_scale,
+                               void * hip_stream,
+                               int32_t is_ring,
+                               const kvfold_layout_t * layout,
+                               const float * d_sink,
+                               const float * d_rel_tbl,
+                               int32_t rel_ext);
+
+/* Tier 3 (Opt-In): SlimInfer B=64 Dynamic Block Pruning (arXiv:2508.06447). */
+int32_t kvfold_slim_compact_blocks(const float * d_x_in,
+                                   float * d_x_out,
+                                   int32_t nt,
+                                   int32_t E,
+                                   int32_t pbase,
+                                   float keep_ratio,
+                                   void * hip_stream,
+                                   const float * d_pend,
+                                   kvfold_log_fn log_fn,
+                                   void * log_ctx);
 
 #ifdef __cplusplus
 }

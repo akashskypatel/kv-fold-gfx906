@@ -378,11 +378,11 @@ __global__ void __launch_bounds__(256) k_fold_v4_unpack_cold(
     int Hkv, int d, int rope_dims, int S,
     size_t lin_rs, size_t lin_hs, int v2bit, int h32_k_start, int use_h32,
     const int32_t * __restrict__ d_sel_pages = nullptr, int sel_stride = 0,
-    float cold_k_gain = 1.0f
+    float cold_k_gain = 1.0f, int ci_base = 0
 ) {
     const int out_slot = blockIdx.x;
     const int h        = blockIdx.y;
-    const int ci       = d_sel_pages ? d_sel_pages[(size_t) h * sel_stride + out_slot] : out_slot;
+    const int ci       = d_sel_pages ? d_sel_pages[(size_t) h * sel_stride + out_slot] : (ci_base + out_slot);
     const int t        = threadIdx.x;
     const int half    = rope_dims >> 1;
     const int words   = kivi3_words(d);
@@ -472,6 +472,128 @@ __global__ void __launch_bounds__(256) k_fold_v4_unpack_cold(
             d_V_lin[dst] = __float2half(vv);
         }
         __syncthreads();
+    }
+}
+
+// QSA in-VRAM block fill: unpacks d_st[1] missed P-token QSA blocks (P divides 64, S = 0)
+// directly from the KIVI-3 cold archive into d_K_cache/d_V_cache at rows (Wb + slot) * P + r.
+__global__ void __launch_bounds__(256) k_fold_v4_unpack_qsa_blocks(
+    const uint32_t * __restrict__ d_k_codes,
+    const __half   * __restrict__ d_k_low,
+    const __half   * __restrict__ d_k_alpha,
+    const uint32_t * __restrict__ d_v_codes,
+    const __half   * __restrict__ d_v_low,
+    const __half   * __restrict__ d_v_alpha,
+    const float    * __restrict__ d_rope_freq,
+    __half         * __restrict__ d_K_cache,
+    __half         * __restrict__ d_V_cache,
+    const int32_t  * __restrict__ d_st,
+    const int32_t  * __restrict__ d_miss,
+    Strides st,
+    int Hkv, int d, int rope_dims, int MM, int Wb, int P,
+    size_t kv_rs, size_t kv_hs, int v2bit, int h32_k_start, int use_h32,
+    float cold_k_gain
+) {
+    const int n_miss = d_st[1];
+    if (n_miss <= 0) return;
+
+    const int h       = blockIdx.y;
+    const int t       = threadIdx.x;
+    const int half    = rope_dims >> 1;
+    const int words   = kivi3_words(d);
+    const int v_words = v2bit ? v2_words(d) : words;
+    const int n_vg    = d / V_GROUP_SIZE;
+
+    __shared__ float    s_k_low[MAX_D];
+    __shared__ float    s_k_alpha[MAX_D];
+    __shared__ float    s_row[MAX_D];
+    __shared__ uint32_t s_codes[MAX_WORDS];
+    __shared__ float    s_v_low[MAX_VG];
+    __shared__ float    s_v_alpha[MAX_VG];
+
+    const int w_t  = t / 10;
+    const int b_t  = (t % 10) * 3;
+    const int w_vt = v2bit ? (t >> 4) : w_t;
+    const int b_vt = v2bit ? ((t & 15) << 1) : b_t;
+    const int vg_t = t >> 5;
+    const int ri   = (t < half) ? t : (t - half);
+    float dsn = 0.0f, dcs = 1.0f, freq = 0.0f;
+    if (t < rope_dims) {
+        freq = d_rope_freq[ri];
+        sincosf(freq, &dsn, &dcs);
+    }
+
+    for (int m = blockIdx.x; m < n_miss; m += gridDim.x) {
+        const int id   = d_miss[m];
+        const int slot = d_miss[MM + m];
+        const int pos0 = id * P;
+        const int ci   = pos0 >> 6;
+        const int tok0 = pos0 & 63;
+
+        if (t < d) {
+            s_k_low[t]   = __half2float(d_k_low  [(size_t) h * st.k_meta + (size_t) ci * d + t]);
+            s_k_alpha[t] = __half2float(d_k_alpha[(size_t) h * st.k_meta + (size_t) ci * d + t]);
+        }
+        __syncthreads();
+
+        const uint32_t * k_page = d_k_codes + (size_t) h * st.k_codes + (size_t) ci * CHUNK_SIZE * words;
+        const uint32_t * v_page = d_v_codes + (size_t) h * st.v_codes + (size_t) ci * CHUNK_SIZE * v_words;
+        const __half   * vl_pg  = d_v_low   + (size_t) h * st.v_meta  + (size_t) ci * CHUNK_SIZE * n_vg;
+        const __half   * va_pg  = d_v_alpha + (size_t) h * st.v_meta  + (size_t) ci * CHUNK_SIZE * n_vg;
+
+        float sn = 0.0f, cs = 1.0f;
+        if (t < rope_dims) sincosf((float) pos0 * freq, &sn, &cs);
+
+        for (int r = 0; r < P; ++r) {
+            const int tok     = tok0 + r;
+            const int dst_row = (Wb + slot) * P + r;
+            const size_t dst  = (size_t) dst_row * kv_rs + (size_t) h * kv_hs + t;
+
+            // Unpack K + forward RoPE
+            if (t < words) s_codes[t] = k_page[(size_t) tok * words + t];
+            __syncthreads();
+
+            float pre = 0.0f;
+            if (t < d) {
+                const uint32_t c = ubfe3(s_codes[w_t], b_t);
+                pre = s_k_low[t] + lm3_dequant(c) * s_k_alpha[t];
+                if (use_h32 && t >= h32_k_start) pre = h32(pre, t & 31);
+                s_row[t] = pre;
+            }
+            __syncthreads();
+
+            if (t < d) {
+                float y = pre;
+                if (t < rope_dims) {
+                    const float x0 = s_row[ri];
+                    const float x1 = s_row[ri + half];
+                    y = (t < half) ? (x0 * cs - x1 * sn) : (x0 * sn + x1 * cs);
+                    const float ncs = cs * dcs - sn * dsn;
+                    const float nsn = sn * dcs + cs * dsn;
+                    cs = ncs;
+                    sn = nsn;
+                }
+                d_K_cache[dst] = __float2half(y * cold_k_gain);
+            }
+            __syncthreads();
+
+            // Unpack V (+ inverse H32)
+            if (t < v_words) s_codes[t] = v_page[(size_t) tok * v_words + t];
+            if (t < n_vg) {
+                s_v_low[t]   = __half2float(vl_pg[(size_t) tok * n_vg + t]);
+                s_v_alpha[t] = __half2float(va_pg[(size_t) tok * n_vg + t]);
+            }
+            __syncthreads();
+
+            if (t < d) {
+                const float vc_f = v2bit ? lm2_dequant(ubfe2(s_codes[w_vt], b_vt))
+                                         : lm3_dequant(ubfe3(s_codes[w_vt], b_vt));
+                float vv = s_v_low[vg_t] + vc_f * s_v_alpha[vg_t];
+                if (use_h32) vv = h32(vv, t & 31);
+                d_V_cache[dst] = __float2half(vv);
+            }
+            __syncthreads();
+        }
     }
 }
 
@@ -1484,7 +1606,8 @@ __global__ void __launch_bounds__(256) k_fold_v4_decode_split(
     int Hkv, int d, int rope_dims, int S, int cold_end, int n_hot,
     int n_hot_splits, int max_splits, int hot_ring_mask,
     size_t kv_rs, size_t kv_hs, int v2bit, int h32_k_start, int use_h32,
-    float cold_k_gain = 1.0f
+    float cold_k_gain = 1.0f,
+    const float * __restrict__ d_rel_tbl = nullptr, int rel_ext = 0, int q_pos = 0
 ) {
     const int h   = blockIdx.x;
     const int sp  = blockIdx.y;
@@ -1569,7 +1692,12 @@ __global__ void __launch_bounds__(256) k_fold_v4_decode_split(
                 dot[g] += __shfl_xor(dot[g], 1, 64);
                 dot[g] += __shfl_xor(dot[g], 2, 64);
                 dot[g] += __shfl_xor(dot[g], 4, 64);
-                if (p8 == 0) s_sc[g][key] = valid ? dot[g] : -INFINITY;
+                if (p8 == 0) {
+                    const int dist = q_pos - pos;
+                    const float rb = (d_rel_tbl && valid && dist >= 0 && dist < rel_ext)
+                                   ? d_rel_tbl[((size_t) h * G + g) * rel_ext + dist] : 0.0f;
+                    s_sc[g][key] = valid ? (dot[g] + rb) : -INFINITY;
+                }
             }
             __syncthreads();
 
@@ -1701,7 +1829,12 @@ __global__ void __launch_bounds__(256) k_fold_v4_decode_split(
                 dot[g] += __shfl_xor(dot[g], 1, 64);
                 dot[g] += __shfl_xor(dot[g], 2, 64);
                 dot[g] += __shfl_xor(dot[g], 4, 64);
-                if (p8 == 0) s_sc[g][key] = dot[g] + ht_delta;
+                if (p8 == 0) {
+                    const int dist = q_pos - pos;
+                    const float rb = (d_rel_tbl && dist >= 0 && dist < rel_ext)
+                                   ? d_rel_tbl[((size_t) h * G + g) * rel_ext + dist] : 0.0f;
+                    s_sc[g][key] = dot[g] + ht_delta + rb;
+                }
             }
             __syncthreads();
 
@@ -2098,6 +2231,70 @@ __global__ void __launch_bounds__(256) k_fold_v4_indexed_mqa_tiles(
     if (lane == 0) {
         out[full_dim]     = maximum;
         out[full_dim + 1] = total;
+    }
+}
+
+// ============================================================================
+// 9. Tier 3 (Opt-In): SlimInfer B=64 Dynamic Block Pruning (arXiv:2508.06447)
+// ============================================================================
+__global__ void __launch_bounds__(256) k_fold_slim_block_energy(
+    const float * __restrict__ d_x,
+    const float * __restrict__ d_pend,
+    float       * __restrict__ d_scores,
+    int nt, int E
+) {
+    const int b     = blockIdx.x;
+    const int t0    = b * SLIM_BLOCK;
+    const int t1    = min(nt, t0 + SLIM_BLOCK);
+    const int tid   = threadIdx.x;
+    const int n_tok = t1 - t0;
+    if (n_tok <= 0) {
+        if (tid == 0) d_scores[b] = 0.0f;
+        return;
+    }
+
+    float sum2 = 0.0f;
+    for (int t = t0; t < t1; ++t) {
+        const float * row = d_x + (size_t) t * E;
+        const float * pr  = d_pend ? (d_pend + (size_t) t * E) : nullptr;
+        for (int j = tid; j < E; j += 256) {
+            const float v = pr ? (row[j] + pr[j]) : row[j];
+            sum2 += v * v;
+        }
+    }
+
+    __shared__ float s_w[4];
+    const float wsum = sum64(sum2);
+    if ((tid & 63) == 0) s_w[tid >> 6] = wsum;
+    __syncthreads();
+    if (tid == 0) {
+        const float tot = s_w[0] + s_w[1] + s_w[2] + s_w[3];
+        d_scores[b] = tot / (float) (n_tok * E);
+    }
+}
+
+__global__ void __launch_bounds__(256) k_fold_slim_gather_f32(
+    const float   * __restrict__ d_in,
+    const float   * __restrict__ d_pend,
+    float         * __restrict__ d_out,
+    const int32_t * __restrict__ d_sel_blocks,
+    int k_keep, int nt, int E
+) {
+    const int k    = blockIdx.x; // 0 .. k_keep - 1
+    const int sb   = d_sel_blocks[k];
+    const int t0   = sb * SLIM_BLOCK;
+    const int t1   = min(nt, t0 + SLIM_BLOCK);
+    const int len  = t1 - t0;
+    const int dst0 = k * SLIM_BLOCK;
+    const int tid  = threadIdx.x;
+
+    for (int r = 0; r < len; ++r) {
+        const float * src = d_in   + (size_t) (t0 + r)   * E;
+        const float * pr  = d_pend ? (d_pend + (size_t) (t0 + r) * E) : nullptr;
+        float       * dst = d_out  + (size_t) (dst0 + r) * E;
+        for (int j = tid; j < E; j += 256) {
+            dst[j] = pr ? (src[j] + pr[j]) : src[j];
+        }
     }
 }
 

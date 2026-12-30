@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdarg>
 #include <cstdio>
+#include <utility>
 #include <vector>
 
 namespace kvfold {
@@ -750,6 +751,82 @@ void FoldKvCache::gather_kv(const int32_t * d_positions, int n_pos,
     );
 }
 
+void FoldKvCache::pack_pages_range(const __half * d_K_ring, const __half * d_V_ring,
+                                   int start_pos, int n_rows, int ring_offset, hipStream_t stream,
+                                   Layout layout) {
+    if (!impl_ || !impl_->ready || n_rows <= 0) return;
+    const Geometry & g = impl_->geom;
+    const Config   & c = impl_->cfg;
+    const int d        = g.head_dim;
+    const int Hkv      = g.n_head_kv;
+    const int start_ci = start_pos / CHUNK_SIZE;
+    const int num_new  = n_rows / CHUNK_SIZE;
+    if (num_new <= 0 || start_ci + num_new > impl_->max_chunks) return;
+    size_t kv_rs, kv_hs;
+    resolve_layout(layout, Hkv, d, kv_rs, kv_hs);
+
+    hipLaunchKernelGGL(
+        detail::k_fold_v4_pack_batch, dim3(num_new, Hkv), dim3(256), 0, stream,
+        d_K_ring, d_V_ring, impl_->d_rope_freq, impl_->d_ir_mask, impl_->d_mu,
+        impl_->d_k_codes, impl_->d_k_low, impl_->d_k_alpha,
+        impl_->d_v_codes, impl_->d_v_low, impl_->d_v_alpha, impl_->d_v_page_mean,
+        impl_->d_c_cent_i8, impl_->d_c_scale, impl_->d_c_spread, impl_->st,
+        Hkv, d, g.rope_dims, 0, start_ci, 0,
+        kv_rs, kv_hs, 1, c.v2bit ? 1 : 0,
+        impl_->h32_k_start, c.use_h32 ? 1 : 0, impl_->inv_n_ir,
+        ring_offset - start_pos
+    );
+    impl_->packed_chunks = std::max(impl_->packed_chunks, start_ci + num_new);
+}
+
+void FoldKvCache::unpack_pages_range(__half * d_K_dst, __half * d_V_dst,
+                                     int start_pos, int n_rows, hipStream_t stream,
+                                     Layout layout) {
+    if (!impl_ || !impl_->ready || n_rows <= 0) return;
+    const Geometry & g = impl_->geom;
+    const Config   & c = impl_->cfg;
+    const int d        = g.head_dim;
+    const int Hkv      = g.n_head_kv;
+    const int start_ci = start_pos / CHUNK_SIZE;
+    const int n_pages  = n_rows / CHUNK_SIZE;
+    if (n_pages <= 0 || start_ci + n_pages > impl_->max_chunks) return;
+    size_t kv_rs, kv_hs;
+    resolve_layout(layout, Hkv, d, kv_rs, kv_hs);
+
+    hipLaunchKernelGGL(
+        detail::k_fold_v4_unpack_cold, dim3(n_pages, Hkv), dim3(256), 0, stream,
+        impl_->d_k_codes, impl_->d_k_low, impl_->d_k_alpha,
+        impl_->d_v_codes, impl_->d_v_low, impl_->d_v_alpha,
+        impl_->d_rope_freq, d_K_dst, d_V_dst, impl_->st,
+        Hkv, d, g.rope_dims, 0, kv_rs, kv_hs, c.v2bit ? 1 : 0,
+        impl_->h32_k_start, c.use_h32 ? 1 : 0,
+        (const int32_t *) nullptr, 0, c.cold_k_gain, start_ci
+    );
+    impl_->packed_chunks = std::min(impl_->packed_chunks, start_ci);
+}
+
+void FoldKvCache::unpack_qsa_blocks(__half * d_K_cache, __half * d_V_cache,
+                                    const int32_t * d_st, const int32_t * d_miss,
+                                    int MM, int Wb, int P, int max_blocks, hipStream_t stream,
+                                    Layout layout) {
+    if (!impl_ || !impl_->ready || max_blocks <= 0) return;
+    const Geometry & g = impl_->geom;
+    const Config   & c = impl_->cfg;
+    const int d   = g.head_dim;
+    const int Hkv = g.n_head_kv;
+    size_t kv_rs, kv_hs;
+    resolve_layout(layout, Hkv, d, kv_rs, kv_hs);
+
+    hipLaunchKernelGGL(
+        detail::k_fold_v4_unpack_qsa_blocks, dim3(std::min(max_blocks, 240), Hkv), dim3(256), 0, stream,
+        impl_->d_k_codes, impl_->d_k_low, impl_->d_k_alpha,
+        impl_->d_v_codes, impl_->d_v_low, impl_->d_v_alpha,
+        impl_->d_rope_freq, d_K_cache, d_V_cache, d_st, d_miss, impl_->st,
+        Hkv, d, g.rope_dims, MM, Wb, P, kv_rs, kv_hs, c.v2bit ? 1 : 0,
+        impl_->h32_k_start, c.use_h32 ? 1 : 0, c.cold_k_gain
+    );
+}
+
 bool FoldKvCache::indexed_mqa_decode(const float * d_q, const int32_t * d_positions,
                                      const __half * d_K_hot, const __half * d_V_hot,
                                      float * d_partials, int n_heads, int full_dim,
@@ -801,7 +878,9 @@ bool FoldKvCache::decode_attn(
     hipStream_t    stream,
     bool           is_ring,
     Layout         layout,
-    const float  * d_sink
+    const float  * d_sink,
+    const float  * d_rel_tbl,
+    int            rel_ext
 ) {
     if (!impl_ || !impl_->ready || impl_->cfg.skip_radar) return false;
     g_ingest_pipes[impl_->device_id].wait_on(stream);
@@ -924,7 +1003,8 @@ bool FoldKvCache::decode_attn(
         impl_->d_v_codes, impl_->d_v_low, impl_->d_v_alpha,                                      \
         impl_->d_sel_pages, impl_->d_sel_delta, impl_->d_k_eff, impl_->d_part_acc, impl_->d_part_ml, \
         impl_->st, Hkv, d, g.rope_dims, s, cold_end, n_hot, n_hot_splits, max_splits,            \
-        ring_mask, kv_rs, kv_hs, v2_flag, impl_->h32_k_start, h32_flag, c.cold_k_gain);          \
+        ring_mask, kv_rs, kv_hs, v2_flag, impl_->h32_k_start, h32_flag, c.cold_k_gain,           \
+        d_rel_tbl, rel_ext, n_kv - 1);                                                           \
     if (res_splits > 0) {                                                                        \
         hipLaunchKernelGGL(                                                                      \
             detail::k_fold_v4_residual_split<GG>, gr_res, dim3(256), 0, stream,                  \
@@ -958,6 +1038,131 @@ bool FoldKvCache::decode_attn(
     );
 
     return true;
+}
+
+// ============================================================================
+// Tier 3 (Opt-In): SlimInfer B=64 Dynamic Block Pruning (arXiv:2508.06447)
+// ============================================================================
+namespace {
+
+struct SlimScratch {
+    float   * d_scores = nullptr;
+    int32_t * d_sel    = nullptr;
+    float   * d_tmp    = nullptr;
+    int       blk_cap  = 0;
+    size_t    tmp_cap  = 0;
+
+    ~SlimScratch() {
+        if (d_scores) (void) hipFree(d_scores);
+        if (d_sel)    (void) hipFree(d_sel);
+        if (d_tmp)    (void) hipFree(d_tmp);
+    }
+
+    bool ensure(int n_blocks, size_t n_floats) {
+        if (n_blocks > blk_cap) {
+            if (d_scores) (void) hipFree(d_scores);
+            if (d_sel)    (void) hipFree(d_sel);
+            d_scores = nullptr; d_sel = nullptr; blk_cap = 0;
+            const int cap = std::max(64, n_blocks);
+            if (hipMalloc(&d_scores, (size_t) cap * sizeof(float)) != hipSuccess ||
+                hipMalloc(&d_sel,    (size_t) cap * sizeof(int32_t)) != hipSuccess) {
+                if (d_scores) { (void) hipFree(d_scores); d_scores = nullptr; }
+                if (d_sel)    { (void) hipFree(d_sel);    d_sel    = nullptr; }
+                return false;
+            }
+            blk_cap = cap;
+        }
+        if (n_floats > tmp_cap) {
+            if (d_tmp) (void) hipFree(d_tmp);
+            d_tmp = nullptr; tmp_cap = 0;
+            if (hipMalloc(&d_tmp, n_floats * sizeof(float)) != hipSuccess) return false;
+            tmp_cap = n_floats;
+        }
+        return true;
+    }
+};
+
+static SlimScratch g_slim_scratch[MAX_DEVS];
+
+} // namespace
+
+int slim_compact_blocks(const float * d_x_in, float * d_x_out, int nt, int E, int pbase,
+                        float keep_ratio, hipStream_t stream, const float * d_pend,
+                        Logger logger) {
+    if (!d_x_in || !d_x_out || nt < 4 * SLIM_BLOCK || E <= 0) return nt;
+    const int n_blocks = (nt + SLIM_BLOCK - 1) / SLIM_BLOCK;
+    const int min_keep = (pbase == 0) ? 2 : 1;
+    int k_keep = (int) std::lround((float) n_blocks * keep_ratio);
+    k_keep = std::max(min_keep + 1, std::min(n_blocks, k_keep));
+    if (k_keep >= n_blocks) return nt;
+
+    const int last_blk = n_blocks - 1;
+    const int last_len = nt - last_blk * SLIM_BLOCK;
+    const int nt_slim  = (k_keep - 1) * SLIM_BLOCK + last_len;
+
+    SlimScratch & sc    = g_slim_scratch[current_dev()];
+    const bool in_place = (d_x_in == d_x_out);
+    if (!sc.ensure(n_blocks, in_place ? (size_t) nt_slim * E : 0)) return nt;
+
+    hipLaunchKernelGGL(
+        detail::k_fold_slim_block_energy, dim3(n_blocks), dim3(256), 0, stream,
+        d_x_in, d_pend, sc.d_scores, nt, E
+    );
+
+    std::vector<float> h_scores((size_t) n_blocks);
+    if (hipMemcpyAsync(h_scores.data(), sc.d_scores, (size_t) n_blocks * sizeof(float),
+                       hipMemcpyDeviceToHost, stream) != hipSuccess ||
+        hipStreamSynchronize(stream) != hipSuccess) {
+        return nt;
+    }
+
+    std::vector<int32_t> sel;
+    sel.reserve((size_t) k_keep);
+    std::vector<std::pair<float, int32_t>> cand;
+    cand.reserve((size_t) n_blocks);
+    for (int b = 0; b < n_blocks; ++b) {
+        if ((pbase == 0 && b == 0) || b == last_blk) {
+            sel.push_back(b);
+        } else {
+            cand.push_back({h_scores[(size_t) b], b});
+        }
+    }
+    const int need = k_keep - (int) sel.size();
+    if (need > 0 && need < (int) cand.size()) {
+        std::nth_element(cand.begin(), cand.begin() + need, cand.end(),
+                         [](const auto & a, const auto & b) { return a.first > b.first; });
+    }
+    for (int i = 0; i < std::min(need, (int) cand.size()); ++i) {
+        sel.push_back(cand[(size_t) i].second);
+    }
+    std::sort(sel.begin(), sel.end());
+
+    if (hipMemcpyAsync(sc.d_sel, sel.data(), (size_t) k_keep * sizeof(int32_t),
+                       hipMemcpyHostToDevice, stream) != hipSuccess) {
+        return nt;
+    }
+
+    float * dst = in_place ? sc.d_tmp : d_x_out;
+    hipLaunchKernelGGL(
+        detail::k_fold_slim_gather_f32, dim3(k_keep), dim3(256), 0, stream,
+        d_x_in, d_pend, dst, sc.d_sel, k_keep, nt, E
+    );
+    if (in_place) {
+        (void) hipMemcpyAsync(d_x_out, sc.d_tmp, (size_t) nt_slim * E * sizeof(float),
+                              hipMemcpyDeviceToDevice, stream);
+    }
+
+    static bool s_logged_slim = false;
+    if (!s_logged_slim && logger.fn) {
+        s_logged_slim = true;
+        char buf[256];
+        std::snprintf(buf, sizeof(buf),
+                      "kvfold: active Tier-3 SlimInfer B=64 block pruning (nt=%d -> %d, blocks=%d -> %d, keep=%.2f)",
+                      nt, nt_slim, n_blocks, k_keep, keep_ratio);
+        logger.fn(buf, logger.ctx);
+    }
+
+    return nt_slim;
 }
 
 } // namespace kvfold

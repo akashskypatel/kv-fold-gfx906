@@ -44,6 +44,9 @@ struct Config {
     float cold_k_gain      = 1.0172f;      // MMSE key temperature equalization for 3-bit K vs FP16 hot window (PhaseAttn v6/v7)
     int   s15_k            = 24;           // Stage-1.5 exact cold-K + coherent-pair candidate pool [0..MAX_PF_K] (0=off)
     float s15_pair_blend   = 0.5f;         // Stage-1.5 coherent-pair blend weight [0..1]
+    bool  use_slim_pf      = false;        // Tier-3 opt-in SlimInfer B=64 dynamic block pruning (arXiv:2508.06447)
+    float slim_keep_ratio  = 0.50f;        // SlimInfer kept block fraction [0.15..0.95]
+    int   slim_start_layer = -1;           // SlimInfer start layer (-1 => max(1, n_layers / 4))
 };
 
 // Strided memory descriptor for caller-owned FP16 KV slabs (token-major, head-major, or interleaved).
@@ -124,6 +127,24 @@ inline void apply_env_overrides(Config & cfg, const char * prefix = "KVFOLD_") {
     if (const char * e = get("S15_PAIR")) {
         cfg.s15_pair_blend = std::max(0.0f, std::min(1.0f, std::strtof(e, nullptr)));
     }
+    if (const char * e = get("PF_SLIM")) {
+        cfg.use_slim_pf = (std::atoi(e) != 0);
+    }
+    if (const char * e = get("PF_SLIM_KEEP")) {
+        cfg.slim_keep_ratio = std::max(0.15f, std::min(0.95f, std::strtof(e, nullptr)));
+    }
+    if (const char * e = get("PF_SLIM_LAYER")) {
+        cfg.slim_start_layer = std::max(1, std::atoi(e));
+    }
+}
+
+// Resolve SlimInfer start layer from Config (default: max(1, n_layers / 4)).
+inline int resolve_slim_start_layer(int n_layers, const Config & cfg) {
+    if (n_layers <= 1) return 1;
+    if (cfg.slim_start_layer > 0) {
+        return std::max(1, std::min(n_layers - 1, cfg.slim_start_layer));
+    }
+    return std::max(1, n_layers / 4);
 }
 
 // Exact per-layer archive + radar scratch estimate (excluding caller-owned hot ring & prefill scratch).

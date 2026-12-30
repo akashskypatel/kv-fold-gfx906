@@ -200,6 +200,25 @@ public:
         inner_.gather_kv(d_positions, n_pos, d_K_hot, d_V_hot, d_K_out, d_V_out, n_kv, stream, is_ring, hot_layout);
     }
 
+    void pack_pages_range(const __half * d_K_ring, const __half * d_V_ring,
+                          int start_pos, int n_rows, int ring_offset, hipStream_t stream,
+                          FoldKvLayout layout = {}) {
+        inner_.pack_pages_range(d_K_ring, d_V_ring, start_pos, n_rows, ring_offset, stream, layout);
+    }
+
+    void unpack_pages_range(__half * d_K_dst, __half * d_V_dst,
+                            int start_pos, int n_rows, hipStream_t stream,
+                            FoldKvLayout layout = {}) {
+        inner_.unpack_pages_range(d_K_dst, d_V_dst, start_pos, n_rows, stream, layout);
+    }
+
+    void unpack_qsa_blocks(__half * d_K_cache, __half * d_V_cache,
+                           const int32_t * d_st, const int32_t * d_miss,
+                           int MM, int Wb, int P, int max_blocks, hipStream_t stream,
+                           FoldKvLayout layout = {}) {
+        inner_.unpack_qsa_blocks(d_K_cache, d_V_cache, d_st, d_miss, MM, Wb, P, max_blocks, stream, layout);
+    }
+
     bool indexed_mqa_decode(const float * d_q, const int32_t * d_positions,
                             const __half * d_K_hot, const __half * d_V_hot,
                             float * d_partials, int n_heads, int full_dim,
@@ -212,13 +231,37 @@ public:
     bool decode_attn(const float * d_q, const __half * d_K, const __half * d_V,
                      const float * d_gate, float * d_out, int n_kv, float attn_scale,
                      hipStream_t stream, bool is_ring = false, FoldKvLayout layout = {},
-                     const float * d_sink = nullptr) {
+                     const float * d_sink = nullptr,
+                     const float * d_rel_tbl = nullptr, int rel_ext = 0) {
         return inner_.decode_attn(d_q, d_K, d_V, d_gate, d_out, n_kv, attn_scale,
-                                  stream, is_ring, layout, d_sink);
+                                  stream, is_ring, layout, d_sink, d_rel_tbl, rel_ext);
     }
 
 private:
     kvfold::FoldKvCache inner_;
 };
+
+inline bool fold_kv_slim_enabled() {
+    const char * e = std::getenv("G9_FOLD_PF_SLIM");
+    return e && *e && std::atoi(e) != 0;
+}
+
+inline float fold_kv_slim_keep_ratio() {
+    const char * e = std::getenv("G9_FOLD_PF_SLIM_KEEP");
+    if (!e || !*e) return 0.50f;
+    return std::max(0.15f, std::min(0.95f, std::strtof(e, nullptr)));
+}
+
+inline int fold_kv_slim_start_layer(int n_layers) {
+    kvfold::Config cfg{};
+    kvfold::apply_env_overrides(cfg, "G9_FOLD_");
+    return kvfold::resolve_slim_start_layer(n_layers, cfg);
+}
+
+inline int fold_kv_slim_compact(const float * d_x_in, float * d_x_out, int nt, int E, int pbase,
+                                float keep_ratio, hipStream_t stream, const float * d_pend = nullptr) {
+    return kvfold::slim_compact_blocks(d_x_in, d_x_out, nt, E, pbase, keep_ratio, stream, d_pend,
+                                       kvfold::Logger{FoldKvCache::stderr_logger, nullptr});
+}
 
 } // namespace g9

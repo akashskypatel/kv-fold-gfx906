@@ -29,6 +29,7 @@ static constexpr int RES_SPLITS   = 4;    // parallel zero-drop residual splits 
 static constexpr int HOT_SINK_CAP = 4;    // default sink tokens [0..S-1]
 static constexpr int HOT_RING_LEN = 1024; // power-of-2 hot ring length (>> W*64 + 64)
 static constexpr int HOT_RING_CAP = HOT_SINK_CAP + HOT_RING_LEN; // 1028 rows
+static constexpr int SLIM_BLOCK   = 64;   // Tier-3 SlimInfer dynamic pruning block size (tokens)
 
 static __host__ __device__ __forceinline__ int hot_slot(int pos, int S) {
     return (pos < S) ? pos : (S + ((pos - S) & (HOT_RING_LEN - 1)));

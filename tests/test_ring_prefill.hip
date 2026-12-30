@@ -211,6 +211,96 @@ int main() {
         return 1;
     }
 
+    // 4. Test QSA in-VRAM archive helpers (pack_pages_range, unpack_pages_range, unpack_qsa_blocks)
+    {
+        Config qsa_cfg{};
+        qsa_cfg.sink_tokens = 0;
+        qsa_cfg.skip_radar  = true;
+        FoldKvCache qsa_cache;
+        if (!qsa_cache.init(geom, qsa_cfg)) { fprintf(stderr, "FAIL qsa init\n"); return 1; }
+        qsa_cache.pack_pages_range(d_K_full, d_V_full, 0, 512, 0, nullptr);
+        if (qsa_cache.packed_chunks() != 8) {
+            fprintf(stderr, "FAIL pack_pages_range: packed_chunks=%d\n", qsa_cache.packed_chunks());
+            return 1;
+        }
+        // Unpack 2 missed P=32 blocks (block IDs 2 and 7 -> slots 0 and 1 at Wb=4)
+        const int MM = 4, Wb = 4, P = 32;
+        int32_t h_st[2] = {0, 2};
+        int32_t h_miss[8] = {2, 7, 0, 0,  0, 1, 0, 0};
+        int32_t * d_st = nullptr, * d_miss = nullptr;
+        CK(hipMalloc(&d_st, sizeof(h_st)));
+        CK(hipMalloc(&d_miss, sizeof(h_miss)));
+        CK(hipMemcpy(d_st, h_st, sizeof(h_st), hipMemcpyHostToDevice));
+        CK(hipMemcpy(d_miss, h_miss, sizeof(h_miss), hipMemcpyHostToDevice));
+        CK(hipMemset(d_K_lin, 0, full_elems * sizeof(__half)));
+        CK(hipMemset(d_V_lin, 0, full_elems * sizeof(__half)));
+        qsa_cache.unpack_qsa_blocks(d_K_lin, d_V_lin, d_st, d_miss, MM, Wb, P, MM, nullptr);
+        CK(hipDeviceSynchronize());
+        std::vector<__half> h_qsa_k((size_t) P * n_head_kv * d);
+        CK(hipMemcpy(h_qsa_k.data(), d_K_lin + (size_t) (Wb * P) * n_head_kv * d,
+                     h_qsa_k.size() * sizeof(__half), hipMemcpyDeviceToHost));
+        double qsa_err2 = 0.0, qsa_ref2 = 0.0;
+        for (int r = 0; r < P; ++r) {
+            for (int i = 0; i < n_head_kv * d; ++i) {
+                const double ref = __half2float(h_K[(size_t) (2 * P + r) * n_head_kv * d + i]);
+                const double got = __half2float(h_qsa_k[(size_t) r * n_head_kv * d + i]);
+                qsa_err2 += (got - ref) * (got - ref);
+                qsa_ref2 += ref * ref;
+            }
+        }
+        const double qsa_rel = sqrt(qsa_err2 / std::max(qsa_ref2, 1e-12));
+        if (qsa_rel > 0.25) {
+            fprintf(stderr, "FAIL unpack_qsa_blocks: rel_l2=%.5f\n", qsa_rel);
+            return 1;
+        }
+        // Rewind via unpack_pages_range (rows [256..512) -> packed_chunks drops to 4)
+        qsa_cache.unpack_pages_range(d_K_lin, d_V_lin, 256, 256, nullptr);
+        if (qsa_cache.packed_chunks() != 4) {
+            fprintf(stderr, "FAIL unpack_pages_range rewind: packed_chunks=%d\n", qsa_cache.packed_chunks());
+            return 1;
+        }
+        CK(hipFree(d_st));
+        CK(hipFree(d_miss));
+    }
+
+    // 5. Test Tier-3 SlimInfer B=64 block compaction (in-place + d_pend residual + edge pinning)
+    {
+        const int slim_nt = 512; // 8 blocks of 64
+        const int slim_E  = 128;
+        std::vector<float> h_x((size_t) slim_nt * slim_E, 0.1f);
+        // Boost blocks 2 and 5 so they are deterministically selected alongside pinned blocks 0 and 7
+        for (int b : {2, 5}) {
+            for (int t = b * SLIM_BLOCK; t < (b + 1) * SLIM_BLOCK; ++t) {
+                for (int j = 0; j < slim_E; ++j) h_x[(size_t) t * slim_E + j] = (float) (b + 1) * 2.0f;
+            }
+        }
+        // Tag block 0 and block 7 with distinct markers
+        for (int j = 0; j < slim_E; ++j) {
+            h_x[j] = 1.25f;
+            h_x[(size_t) (slim_nt - 1) * slim_E + j] = 3.75f;
+        }
+        float * d_x = nullptr;
+        CK(hipMalloc(&d_x, h_x.size() * sizeof(float)));
+        CK(hipMemcpy(d_x, h_x.data(), h_x.size() * sizeof(float), hipMemcpyHostToDevice));
+        const int nt_slim = slim_compact_blocks(d_x, d_x, slim_nt, slim_E, /*pbase=*/0, 0.50f, nullptr);
+        CK(hipDeviceSynchronize());
+        if (nt_slim != 256) {
+            fprintf(stderr, "FAIL slim_compact_blocks: expected nt_slim=256, got %d\n", nt_slim);
+            return 1;
+        }
+        std::vector<float> h_out((size_t) nt_slim * slim_E);
+        CK(hipMemcpy(h_out.data(), d_x, h_out.size() * sizeof(float), hipMemcpyDeviceToHost));
+        // Expected chronological blocks: [0, 2, 5, 7]
+        if (fabsf(h_out[0] - 1.25f) > 1e-4f ||
+            fabsf(h_out[(size_t) SLIM_BLOCK * slim_E] - 6.0f) > 1e-4f ||
+            fabsf(h_out[(size_t) (2 * SLIM_BLOCK) * slim_E] - 12.0f) > 1e-4f ||
+            fabsf(h_out[(size_t) (nt_slim - 1) * slim_E] - 3.75f) > 1e-4f) {
+            fprintf(stderr, "FAIL slim_compact_blocks block order/values mismatch\n");
+            return 1;
+        }
+        CK(hipFree(d_x));
+    }
+
     CK(hipFree(d_K_full)); CK(hipFree(d_V_full));
     CK(hipFree(d_K_lin));  CK(hipFree(d_V_lin));
     CK(hipFree(d_K_hot));  CK(hipFree(d_V_hot));

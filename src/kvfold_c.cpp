@@ -42,6 +42,9 @@ static kvfold::Config to_cpp_cfg(const kvfold_config_t * c) {
     out.cold_k_gain      = c->cold_k_gain;
     out.s15_k            = c->s15_k;
     out.s15_pair_blend   = c->s15_pair_blend;
+    out.use_slim_pf      = c->use_slim_pf != 0;
+    out.slim_keep_ratio  = c->slim_keep_ratio;
+    out.slim_start_layer = c->slim_start_layer;
     return out;
 }
 
@@ -67,6 +70,9 @@ static kvfold_config_t to_c_cfg(const kvfold::Config & c) {
     out.cold_k_gain      = c.cold_k_gain;
     out.s15_k            = c.s15_k;
     out.s15_pair_blend   = c.s15_pair_blend;
+    out.use_slim_pf      = c.use_slim_pf ? 1 : 0;
+    out.slim_keep_ratio  = c.slim_keep_ratio;
+    out.slim_start_layer = c.slim_start_layer;
     return out;
 }
 
@@ -274,6 +280,64 @@ void kvfold_gather_kv(kvfold_handle_t h,
                        to_cpp_layout(hot_layout));
 }
 
+void kvfold_pack_pages_range(kvfold_handle_t h,
+                             const void * d_K_ring,
+                             const void * d_V_ring,
+                             int32_t start_pos,
+                             int32_t n_rows,
+                             int32_t ring_offset,
+                             void * hip_stream,
+                             const kvfold_layout_t * layout) {
+    if (!h) return;
+    h->inner.pack_pages_range(static_cast<const __half *>(d_K_ring),
+                              static_cast<const __half *>(d_V_ring),
+                              start_pos,
+                              n_rows,
+                              ring_offset,
+                              static_cast<hipStream_t>(hip_stream),
+                              to_cpp_layout(layout));
+}
+
+void kvfold_unpack_pages_range(kvfold_handle_t h,
+                               void * d_K_dst,
+                               void * d_V_dst,
+                               int32_t start_pos,
+                               int32_t n_rows,
+                               void * hip_stream,
+                               const kvfold_layout_t * layout) {
+    if (!h) return;
+    h->inner.unpack_pages_range(static_cast<__half *>(d_K_dst),
+                                static_cast<__half *>(d_V_dst),
+                                start_pos,
+                                n_rows,
+                                static_cast<hipStream_t>(hip_stream),
+                                to_cpp_layout(layout));
+}
+
+void kvfold_unpack_qsa_blocks(kvfold_handle_t h,
+                              void * d_K_cache,
+                              void * d_V_cache,
+                              const int32_t * d_st,
+                              const int32_t * d_miss,
+                              int32_t MM,
+                              int32_t Wb,
+                              int32_t P,
+                              int32_t max_blocks,
+                              void * hip_stream,
+                              const kvfold_layout_t * layout) {
+    if (!h) return;
+    h->inner.unpack_qsa_blocks(static_cast<__half *>(d_K_cache),
+                               static_cast<__half *>(d_V_cache),
+                               d_st,
+                               d_miss,
+                               MM,
+                               Wb,
+                               P,
+                               max_blocks,
+                               static_cast<hipStream_t>(hip_stream),
+                               to_cpp_layout(layout));
+}
+
 int32_t kvfold_indexed_mqa_decode(kvfold_handle_t h,
                                   const float * d_q,
                                   const int32_t * d_positions,
@@ -330,6 +394,60 @@ int32_t kvfold_decode_attn(kvfold_handle_t h,
                                 d_sink)
                ? 1
                : 0;
+}
+
+int32_t kvfold_decode_attn_rel(kvfold_handle_t h,
+                               const float * d_q,
+                               const void * d_K,
+                               const void * d_V,
+                               const float * d_gate,
+                               float * d_out,
+                               int32_t n_kv,
+                               float attn_scale,
+                               void * hip_stream,
+                               int32_t is_ring,
+                               const kvfold_layout_t * layout,
+                               const float * d_sink,
+                               const float * d_rel_tbl,
+                               int32_t rel_ext) {
+    if (!h) return 0;
+    return h->inner.decode_attn(d_q,
+                                static_cast<const __half *>(d_K),
+                                static_cast<const __half *>(d_V),
+                                d_gate,
+                                d_out,
+                                n_kv,
+                                attn_scale,
+                                static_cast<hipStream_t>(hip_stream),
+                                is_ring != 0,
+                                to_cpp_layout(layout),
+                                d_sink,
+                                d_rel_tbl,
+                                rel_ext)
+               ? 1
+               : 0;
+}
+
+int32_t kvfold_slim_compact_blocks(const float * d_x_in,
+                                   float * d_x_out,
+                                   int32_t nt,
+                                   int32_t E,
+                                   int32_t pbase,
+                                   float keep_ratio,
+                                   void * hip_stream,
+                                   const float * d_pend,
+                                   kvfold_log_fn log_fn,
+                                   void * log_ctx) {
+    kvfold::Logger logger{log_fn, log_ctx};
+    return kvfold::slim_compact_blocks(d_x_in,
+                                       d_x_out,
+                                       nt,
+                                       E,
+                                       pbase,
+                                       keep_ratio,
+                                       static_cast<hipStream_t>(hip_stream),
+                                       d_pend,
+                                       logger);
 }
 
 } // extern "C"

@@ -24,7 +24,9 @@ int main(void) {
     if (cfg.k_min != 8 || cfg.k_max != 16 || cfg.use_h32 != 1 || cfg.use_spread != 1 ||
         cfg.use_sparse_pf != 1 || cfg.pf_k != 48 || cfg.use_async_ingest != 1 ||
         cfg.cold_k_gain < 1.01f || cfg.cold_k_gain > 1.02f ||
-        cfg.s15_k != 24 || cfg.s15_pair_blend < 0.49f || cfg.s15_pair_blend > 0.51f) {
+        cfg.s15_k != 24 || cfg.s15_pair_blend < 0.49f || cfg.s15_pair_blend > 0.51f ||
+        cfg.use_slim_pf != 0 || cfg.slim_keep_ratio < 0.49f || cfg.slim_keep_ratio > 0.51f ||
+        cfg.slim_start_layer != -1) {
         fprintf(stderr, "FAIL: unexpected kvfold_default_config values\n");
         return 1;
     }
