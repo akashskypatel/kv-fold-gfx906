@@ -346,7 +346,7 @@ bool FoldKvCache::init(const Geometry & geom, const Config & cfg,
         const size_t Gsz = (size_t) impl_->G;
         if (!alloc(impl_->d_ir_mask,     (size_t) head_dim * sizeof(float)) ||
             !alloc(impl_->d_mu,          Hkv * head_dim * sizeof(float)) ||
-            (c.use_residual && !alloc(impl_->d_v_page_mean, Hkv * st.k_meta * sizeof(__half))) ||
+            !alloc(impl_->d_v_page_mean, Hkv * st.k_meta * sizeof(__half)) ||
             !alloc(impl_->d_c_cent_i8,   Hkv * st.c_cent_i8 * sizeof(int8_t)) ||
             !alloc(impl_->d_c_scale,     Hkv * st.c_scale   * sizeof(float)) ||
             (c.use_spread && !alloc(impl_->d_c_spread, Hkv * st.c_scale * sizeof(float))) ||
@@ -526,7 +526,9 @@ int FoldKvCache::materialize_sparse_prefill(const void * d_q, bool q_is_f16,
     const int cold_end         = s + M * CHUNK_SIZE;
     const int tail_n           = std::max(0, pbase - cold_end);
     const int k_pf             = c.pf_k;
-    const int sparse_tail_base = s + k_pf * CHUNK_SIZE;
+    const int n_sum            = (M > k_pf && impl_->d_v_page_mean) ? std::min(CHUNK_SIZE, M - k_pf) : 0;
+    const int summary_base     = s + k_pf * CHUNK_SIZE;
+    const int sparse_tail_base = summary_base + n_sum;
     const int n_sparse_prefix  = sparse_tail_base + tail_n;
 
     if (!c.use_sparse_pf || c.skip_radar || !d_q || nt <= 0 ||
@@ -541,13 +543,13 @@ int FoldKvCache::materialize_sparse_prefill(const void * d_q, bool q_is_f16,
 
     if (!impl_->logged_pf) {
         impl_->logged_pf = true;
-        impl_->logf("kvfold: active block-sparse prefill (pbase=%d -> %d, cold_pages=%d -> pf_k=%d, nt=%d, d=%d, G=%d, n_kv_heads=%d)",
-                    pbase, n_sparse_prefix, M, k_pf, nt, d, G, Hkv);
+        impl_->logf("kvfold: active block-sparse prefill (pbase=%d -> %d, cold_pages=%d -> pf_k=%d + %d mean_sum, nt=%d, d=%d, G=%d, n_kv_heads=%d)",
+                    pbase, n_sparse_prefix, M, k_pf, n_sum, nt, d, G, Hkv);
     }
 
-    const int n_qgroups = std::max(1, std::min(PF_QGROUPS, (nt + 15) / 16));
+    const int n_qgroups = std::max(1, std::min(PF_QGROUPS, nt));
 
-    // 1. Pool chunk queries into n_qgroups pre-RoPE M_IR INT8 radar queries
+    // 1. Extract XAttention unaveraged strided probes + Prism spectral RMS energy calibration
     hipLaunchKernelGGL(
         detail::k_fold_v4_prep_q_prefill, dim3(n_qgroups, G, Hkv), dim3(256), 0, stream,
         d_q, impl_->d_rope_freq, impl_->d_ir_mask,
@@ -555,7 +557,7 @@ int FoldKvCache::materialize_sparse_prefill(const void * d_q, bool q_is_f16,
         H, G, d, g.rope_dims, pbase, nt, n_qgroups, q_is_f16 ? 1 : 0
     );
 
-    // 2. Hardware sdot4 radar scoring over all M cold pages
+    // 2. Hardware sdot4 radar scoring over all M cold pages (bath-centered K + variance protection)
     hipLaunchKernelGGL(
         detail::k_fold_v4_score_pages_prefill, dim3((M + 3) / 4, Hkv), dim3(256), 0, stream,
         impl_->d_pf_q_ir_i8, impl_->d_pf_q_ir_scale, impl_->d_pf_q_ir_nrm2,
@@ -563,7 +565,7 @@ int FoldKvCache::materialize_sparse_prefill(const void * d_q, bool q_is_f16,
         impl_->st, G, d, M, n_qgroups, attn_scale
     );
 
-    // 3. Select exact top-pf_k cold pages per KV head (sorted chronologically)
+    // 3. FlashPrefill V2 64-bin histogram single-pass selection + edge pinning (sorted ascending)
     hipLaunchKernelGGL(
         detail::k_fold_v4_select_pages_prefill, dim3(Hkv), dim3(256), 0, stream,
         impl_->d_page_scores, impl_->d_pf_sel_pages, impl_->st.page_sc, M, k_pf
@@ -579,6 +581,17 @@ int FoldKvCache::materialize_sparse_prefill(const void * d_q, bool q_is_f16,
         impl_->h32_k_start, c.use_h32 ? 1 : 0,
         impl_->d_pf_sel_pages, MAX_PF_K, c.cold_k_gain
     );
+
+    // 4b. FlashPrefill V2 zero-order mean-correction summary page for unselected cold pages
+    if (n_sum > 0) {
+        hipLaunchKernelGGL(
+            detail::k_fold_v4_pack_pf_mean_summary, dim3(n_sum, Hkv), dim3(256), 0, stream,
+            impl_->d_k_low, impl_->d_v_page_mean, impl_->d_rope_freq, impl_->d_pf_sel_pages,
+            d_K_lin, d_V_lin, impl_->st,
+            Hkv, d, g.rope_dims, s, M, k_pf, n_sum, summary_base,
+            lin_rs, lin_hs, impl_->h32_k_start, c.use_h32 ? 1 : 0, c.cold_k_gain
+        );
+    }
 
     // 5. Copy hot sinks [0..S-1] and hot tail [cold_end..pbase-1] -> [sparse_tail_base..n_sparse_prefix-1]
     const int n_hot = s + tail_n;

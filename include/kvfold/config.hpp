@@ -38,7 +38,7 @@ struct Config {
     bool  use_residual     = false;        // opt-in zero-drop value moment residual
     float res_var_scale    = 0.0f;         // diagonal key variance weight in residual [0..1]
     int   sel_stride       = 1;            // periodic radar reuse stride (1..16)
-    bool  use_sparse_pf    = false;        // opt-in block-sparse prefill compaction via M_IR INT8 radar
+    bool  use_sparse_pf    = true;         // block-sparse prefill compaction (XAttention + Prism + FlashPrefill V2, on by default)
     int   pf_k             = 48;           // top-k cold pages materialized per KV head in sparse prefill [8..MAX_PF_K]
     bool  use_async_ingest = true;         // overlap ingest_prefill on per-device side HIP stream
     float cold_k_gain      = 1.0172f;      // MMSE key temperature equalization for 3-bit K vs FP16 hot window (PhaseAttn v6/v7)
@@ -153,7 +153,7 @@ inline size_t estimate_layer_archive_bytes(const Geometry & geom, const Config &
             D * sizeof(float) +
             Hkv * (
                 D * sizeof(float) +
-                (cfg.use_residual ? k_meta : 0u) +
+                k_meta +                                              // d_v_page_mean (__half)
                 max_chunks * SUBBLOCKS * D * sizeof(int8_t) +
                 max_chunks * SUBBLOCKS * (cfg.use_spread ? 2u : 1u) * sizeof(float) +
                 G * D * (2 * sizeof(float) + sizeof(int8_t)) +
