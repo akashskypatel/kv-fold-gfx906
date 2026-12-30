@@ -1,0 +1,73 @@
+# Fold-KV v4.4 Architecture & Mathematical Specification
+
+`kv-fold-gfx906` implements a standalone, inference-engine-agnostic HIP runtime for **Fold-KV v4.4**, designed for long-context LLM decoding on AMD Instinct MI50 / Vega 20 (`gfx906`, Wave64, 32 GB HBM2) with portable HIP fallbacks for other targets.
+
+---
+
+## 1. Memory Hierarchy (Ring + Cold Archive)
+
+For a sequence of length $n_{\text{kv}}$ with sink budget $S$ (default $4$), page size $B = 64$, and hot window $W$ pages (default $W = 4$, $256$ tokens):
+
+- **Hot FP16 Ring (`S + 1024 = 1028` rows/layer)**:
+  - Stores exact FP16 sinks $[0, S)$ and the recent hot tail $[S + M B, n_{\text{kv}})$ via power-of-2 ring indexing:
+    $$\text{slot}(p) = \begin{cases} p & p < S \\ S + ((p - S) \bmod 1024) & p \ge S \end{cases}$$
+- **Cold Archive ($M = \max(0, \lceil (n_{\text{kv}} - S)/B \rceil - W)$ pages/layer)**:
+  - **Pre-RoPE Keys (`K`)**: Inverse-RoPE'd on ingest, optionally `H32`-rotated on unrotated NoPE dimensions $[d_r, d_h)$, quantized per-page per-channel using 3-bit Gaussian Lloyd-Max centroids (`10 x 3b` per `uint32_t`, FP16 mean $\mu_{c,j}$ and std $\sigma_{c,j}$). Forward-RoPE is re-applied on the fly during decode.
+  - **Values (`V`)**: Optionally `H32`-rotated in 32-dim blocks, quantized per-token per-32-element group using 3-bit (`10 x 3b`) or asymmetric 2-bit (`16 x 2b`, `v2bit=true`) Gaussian Lloyd-Max centroids with a 1-step LSQ scale refinement.
+- **1-Layer Shared Linear Prefill Scratch**:
+  - During chunked prefill (`materialize_prefill` -> engine FP16 prefill attention -> `ingest_prefill`), only a single layer's linear FP16 `[max_ctx, Hkv, 2, d]` buffer is needed across the entire model.
+
+### Memory Crossover Formula
+
+Total VRAM across $L$ folded layers at `max_ctx`:
+$$V_{\text{fold}}(L, \text{ctx}) = L \cdot \min(\text{ctx}, S + 1024) \cdot R_{\text{f16}} + \text{ctx} \cdot R_{\text{f16}} + L \cdot A_{\text{layer}}(\text{ctx})$$
+where $R_{\text{f16}} = 4 H_{\text{kv}} d$ bytes/token/layer and $A_{\text{layer}}$ is computed exactly by `kvfold::estimate_layer_archive_bytes()`. `kvfold::should_enable()` compares $V_{\text{fold}}$ directly against any host engine's baseline KV format (`baseline_bytes_per_tok_per_layer`).
+
+---
+
+## 2. Sub-Block $M_{\text{IR}}$ Radar & Adaptive Page Selection
+
+1. **RoPE-Invariant Subspace ($M_{\text{IR}}$)**:
+   $$I = \{ i < d_r / 2 : \theta_i (B - 1) < \pi / 2 \}, \qquad M_{\text{IR}} = I \cup (I + d_r/2) \cup [d_r, d_h)$$
+2. **Centered 16-Token Sub-Block Radar**:
+   - Each 64-token page is split into 4 sub-blocks of 16 tokens. On ingest, pre-RoPE keys projected onto $M_{\text{IR}}$ are mean-direction/norm summarized, centered against the per-KV-head calibration baseline $\mu_h$ (estimated from up to the first 64 pages), and quantized to symmetric INT8.
+   - At decode time, `k_fold_v4_score_pages` scores every cold page with `v_dot4_i32_i8` (`sdot4`) across all $G$ query heads in the GQA group.
+3. **Log-Normal Within-Sub-Block Spread Bonus (`use_spread=true`)**:
+   - Each sub-block records its isotropic variance $v_{\text{sb}} = \max(\overline{\|x\|^2} - \|\bar{x}\|^2, 0) / |M_{\text{IR}}|$.
+   - Radar adds $\min(\tfrac{1}{2} a^2 \|q_{\text{IR}}\|^2 v_{\text{sb}}, 4.0) / a$ (where $a = \text{attn\_scale}$), preventing high-variance needle pages from being under-scored by their mean.
+4. **Z-Scored Participation-Ratio Budget (`k_fold_v4_select_pages`)**:
+   - Top-$K$ page scores are z-scored ($z_r = (s_r - \bar{s}) / \sigma_s$), converted to softmax weights $p_r \propto \exp((z_r - z_0)/\tau)$, and mapped to an adaptive unfold count:
+     $$k_{\text{eff}} = \text{clamp}\!\left(\lceil \gamma / \sum_r p_r^2 \rceil,\; k_{\min},\; k_{\max}\right)$$
+5. **Opt-In Systematic PPS Horvitz–Thompson Tail Survey (`ht_tail > 0`)**:
+   - Draws $r_{\text{tail}} \le 8$ additional distinct unopened pages using deterministic Philox4x32-10 systematic probability-proportional-to-size (PPS) sampling with defensively floored, capped inclusion probabilities $\pi_j \in (0, 1]$, adding logit offset $\delta_j = -\log \pi_j$ during decode.
+
+---
+
+## 3. Orthogonal `H32` Rotation (`use_h32=true`)
+
+The normalized order-32 Sylvester–Hadamard matrix
+$$H_{32} = 2^{-5/2} H_2^{\otimes 5}, \qquad H_{32}^\top = H_{32}, \qquad H_{32}^2 = I_{32}$$
+is implemented in 5 register-only `__shfl_xor` butterflies (`kvfold::h32`) with zero shared memory. Because $H_{32}$ is orthogonal and involutory:
+- Values `V` are rotated into the `H32` domain on pack and rotated back **once per split accumulator** at the end of `k_fold_v4_decode_split` / `k_fold_v4_indexed_mqa_tiles` (linearity of weighted sums).
+- Unrotated NoPE key dimensions $[d_r, d_h)$ are rotated on pack, and the query's NoPE slice is rotated once when loaded into LDS (`(H q)^\top (H k) = q^\top k`), avoiding any per-token inverse transform on keys.
+
+---
+
+## 4. GFX906 (MI50) Hardware Optimizations
+
+- **`-ffp-contract=off`** on `src/fold_kv_cache.hip` to prevent FMA contraction drift across decode splits.
+- **`v_bfe_u32`** (`__builtin_amdgcn_ubfe`) for single-cycle 3-bit and 2-bit code unpacking.
+- **`v_dot4_i32_i8`** (`__builtin_amdgcn_sdot4`) for 4-way INT8 radar scoring (packing 2 sub-blocks per Wave64 when $d \le 128$).
+- **Wave64 DPP & `ds_swizzle`** (`mov_dpp`, `ds_swizzle`) for low-latency butterfly reductions.
+- **Zero-copy `indexed_mqa_decode`**: for NoPE models with their own sparse token indexer (`skip_radar=true`), decodes directly over hot FP16 + cold Lloyd-Max K/V in registers without a `gather_kv` round-trip.
+
+---
+
+## 5. Technical Attributions
+
+Only concepts directly implemented in this repository are attributed here:
+
+- **Gaussian Lloyd-Max 3-bit / 2-bit quantization**: J. Max (1960), *"Quantizing for Minimum Distortion"*, IRE Trans. Info. Theory; pre-RoPE Gaussian Lloyd-Max KV codebook formulation as used in PhaseAttn (`phase_q3` / `phase_q2`).
+- **Per-channel Keys / Per-token Values KV layout**: Z. Liu et al. (2024), *KIVI: A Tuning-Free Asymmetric 2bit Quantization for KV Cache*.
+- **Attention sinks + sliding hot window**: G. Xiao et al. (2024), *Efficient Streaming Language Models with Attention Sinks* (StreamingLLM).
+- **Order-32 Hadamard block rotation (`H32`), log-normal sub-block variance radar bonus, and systematic PPS Horvitz–Thompson tail sampling with Philox4x32-10**: inspired by *Flat Inference* (`H32`, log-normal cluster spread, and systematic PPS HT estimators); Philox4x32-10 counter-based PRNG from J. K. Salmon et al. (SC 2011).

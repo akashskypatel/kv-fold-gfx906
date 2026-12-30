@@ -1,6 +1,6 @@
 # Fold-KV Kernel Extraction & Portability Plan (`kv-fold-gfx906`)
 
-> **Status**: Phases 0–2 complete — ready for Phase 3 (GPU tests & benchmarks)  
+> **Status**: Phases 0–4 authored (all kernels, C/C++ API, tests, benchmark, docs, and `ruby-gfx906` adapter complete) — ready for MI50 `gfx906` build & CTest run  
 > **Source Repo**: `/workspace/ruby-gfx906` (`feat/monoidfoldcache-fold-kv` @ `6481c81`, Fold-KV v4.4)  
 > **Target Repo**: `/workspace/kv-fold-gfx906`  
 > **Primary Target**: AMD Instinct MI50 / Vega 20 (`gfx906`, Wave64, ROCm/HIP) with portable HIP fallback for other ROCm/CUDA-HIP targets.
@@ -133,19 +133,19 @@ Legend: `[ ]` Not started · `[/]` In progress · `[x]` Complete · `[!]` Blocke
 - [x] **2.3** Enforce `-ffp-contract=off` on `src/fold_kv_cache.hip` in `CMakeLists.txt` and add `kvfold::kvfold` exported CMake target + `kvfoldConfig.cmake.in`.
 
 ### Phase 3 — Verification Suite & Benchmarks (on MI50 `gfx906`)
-- [ ] **3.1** Build `tests/test_primitives.hip`: verify `H32(H32(x)) == x` (<1e-5), LM3/LM2 centroid symmetry & roundtrip, `fold_ubfe3`/`fold_ubfe2`, `fold_sdot4`, Philox4x32-10 uniformity.
-- [ ] **3.2** Port & expand `tools/g9-fold-kv-test.hip` -> `tests/test_decode_parity.hip`: sweep `d={128, 256}`, `G={1, 6, 8, 16}`, `rope_dims={0, 64, 128}`, `v2bit={0, 1}`, `use_h32={0, 1}`, `use_spread={0, 1}`, `use_residual={0, 1}`, `ht_tail={0, 2}`, `d_sink` & `d_gate`, verifying cosine similarity & needle recall against dense FP16 reference.
-- [ ] **3.3** Add `tests/test_ring_prefill.hip`: multi-chunk prefill (`pbase > 0`) + ring wraparound past `1028` tokens + `reset()` lifecycle.
-- [ ] **3.4** Add `tests/test_indexed_mqa.hip`: fused `indexed_mqa_decode` vs `gather_kv` + reference MQA attention.
-- [ ] **3.5** Add `tests/test_c_abi.c`: pure C11 compilation & smoke test of `kvfold_c.h`.
-- [ ] **3.6** Add `benchmarks/bench_fold_kv.hip`: standalone MI50 latency & VRAM sweep (`16K..256K`) comparing dense FP16 vs Fold-KV.
+- [/] **3.1** Build `tests/test_primitives.hip`: authored (`H32(H32(x)) == x`, LM3/LM2 symmetry, `ubfe3`/`ubfe2`, `sdot4`, Wave64/32 reductions, Philox4x32-10); pending MI50 compile & run.
+- [/] **3.2** Port & expand `tools/g9-fold-kv-test.hip` -> `tests/test_decode_parity.hip`: authored (9-case sweep across `d={64,128,256}`, `G={1,6,8,16}`, `rope_dims={0,64,128}`, `v2bit`, `use_h32`, `use_spread`, `use_residual`, `ht_tail`, `d_sink`, `d_gate`, `custom_inv_freq`, `Allocator`, `Logger`); pending MI50 compile & run.
+- [/] **3.3** Add `tests/test_ring_prefill.hip`: authored (5-chunk prefill + ring wraparound past `1028` tokens + `reset()` lifecycle); pending MI50 compile & run.
+- [/] **3.4** Add `tests/test_indexed_mqa.hip`: authored (fused `indexed_mqa_decode` vs `gather_kv` + reference MQA across `k3_v3_h32`, `k3_v2_h32`, `k3_v3_noh32`); pending MI50 compile & run.
+- [/] **3.5** Add `tests/test_c_abi.c`: authored (pure C11 compilation & lifecycle smoke test of `kvfold_c.h`); pending MI50 compile & run.
+- [/] **3.6** Add `benchmarks/bench_fold_kv.hip`: authored (`16K..256K` MI50 latency & VRAM crossover sweep); pending MI50 compile & run.
 
 ### Phase 4 — Documentation & Integration Adapters
-- [ ] **4.1** Port engine-agnostic math, memory layout, and verified attributions into `docs/architecture.md`.
-- [ ] **4.2** Write `docs/integration-guide.md` and `examples/minimal_hip_example.hip`.
-- [ ] **4.3** Write `examples/ruby_gfx906_adapter.hpp` compatibility shim and verify `ruby-gfx906` builds & passes `gpu-fold-kv-eval.yml` against `kv-fold-gfx906` with zero KLD/speed regression.
+- [x] **4.1** Port engine-agnostic math, memory layout, and verified attributions into `docs/architecture.md`.
+- [x] **4.2** Write `docs/integration-guide.md` and `examples/minimal_hip_example.hip`.
+- [/] **4.3** Write `examples/ruby_gfx906_adapter.hpp` compatibility shim (authored); pending `ruby-gfx906` CI build & `gpu-fold-kv-eval.yml` parity check.
 
 ### Phase 5 — Future Portability Extensions (Post-Extraction)
-- [ ] **5.1** Add `RoPEStyle::INTERLEAVED` (`2i, 2i+1`) and custom `inv_freq` array support (for YaRN / LongRoPE / mRoPE).
+- [ ] **5.1** Add `RoPEStyle::INTERLEAVED` (`2i, 2i+1`) (`custom_inv_freq` already landed in Phase 1.2/2.1).
 - [ ] **5.2** Add `hip_bfloat16` KV input/output overload alongside `__half`.
 - [ ] **5.3** Add optional `ggml` / `llama.cpp` or PyTorch C++ extension example bindings.

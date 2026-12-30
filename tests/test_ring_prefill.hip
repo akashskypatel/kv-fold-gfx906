@@ -1,0 +1,175 @@
+// Multi-chunk prefill + hot-ring wraparound (> HOT_RING_CAP=1028) + reset() lifecycle test.
+// Verifies that materialize_prefill -> ingest_prefill -> decode_attn(is_ring=true) matches
+// linear-mode decode_attn(is_ring=false) across chunk boundaries and ring wraparound.
+#include "kvfold/cache.hpp"
+#include <hip/hip_runtime.h>
+#include <hip/hip_fp16.h>
+#include <algorithm>
+#include <cmath>
+#include <cstdio>
+#include <random>
+#include <vector>
+
+#define CK(x) do { hipError_t e_ = (x); if (e_ != hipSuccess) { \
+    fprintf(stderr, "HIP error %s at %s:%d: %s\n", hipGetErrorString(e_), __FILE__, __LINE__, #x); \
+    return 1; } } while (0)
+
+using namespace kvfold;
+
+static void apply_rope_host(std::vector<float> & v, int pos, int rope_dims, float rope_base) {
+    const int half = rope_dims / 2;
+    const float ts = powf(rope_base, -2.0f / (float) rope_dims);
+    for (int i = 0; i < half; ++i) {
+        const float th = (float) pos * powf(ts, (float) i);
+        const float cs = cosf(th), sn = sinf(th);
+        const float x0 = v[(size_t) i], x1 = v[(size_t) (i + half)];
+        v[(size_t) i]          = x0 * cs - x1 * sn;
+        v[(size_t) (i + half)] = x0 * sn + x1 * cs;
+    }
+}
+
+int main() {
+    const int n_head    = 16;
+    const int n_head_kv = 2;
+    const int d         = 128;
+    const int rope_dims = 64;
+    const float rope_base = 1000000.0f;
+    const float scale   = 1.0f / sqrtf((float) d);
+    const int total_tok = 2560; // > 2 * HOT_RING_CAP (1028) to exercise wraparound twice
+    const int chunk_sz  = 512;  // 5 prefill chunks: 0->512->1024->1536->2048->2560
+
+    std::mt19937 rng(2026);
+    std::normal_distribution<float> nd(0.0f, 0.35f);
+
+    std::vector<__half> h_K((size_t) total_tok * n_head_kv * d);
+    std::vector<__half> h_V((size_t) total_tok * n_head_kv * d);
+    std::vector<float>  h_q((size_t) n_head * d);
+
+    const int needle_pos = 700;
+    std::vector<float> needle_k((size_t) d), needle_v((size_t) d);
+    for (int i = 0; i < d; ++i) {
+        needle_k[(size_t) i] = nd(rng) * 3.0f;
+        needle_v[(size_t) i] = (i & 1) ? -1.2f : 1.2f;
+    }
+
+    std::vector<float> tmp((size_t) d);
+    for (int p = 0; p < total_tok; ++p) {
+        const bool is_n = (p >= needle_pos && p < needle_pos + 8);
+        for (int h = 0; h < n_head_kv; ++h) {
+            if (is_n) tmp = needle_k;
+            else for (int i = 0; i < d; ++i) tmp[(size_t) i] = nd(rng);
+            apply_rope_host(tmp, p, rope_dims, rope_base);
+            for (int i = 0; i < d; ++i) {
+                const size_t idx = ((size_t) p * n_head_kv + h) * d + i;
+                h_K[idx] = __float2half(tmp[(size_t) i]);
+                h_V[idx] = __float2half(is_n ? needle_v[(size_t) i] : nd(rng));
+            }
+        }
+    }
+    for (int qh = 0; qh < n_head; ++qh) {
+        tmp = needle_k;
+        apply_rope_host(tmp, total_tok - 1, rope_dims, rope_base);
+        for (int i = 0; i < d; ++i) h_q[(size_t) qh * d + i] = tmp[(size_t) i];
+    }
+
+    __half * d_K_full = nullptr, * d_V_full = nullptr;
+    __half * d_K_lin  = nullptr, * d_V_lin  = nullptr;
+    __half * d_K_hot  = nullptr, * d_V_hot  = nullptr;
+    float  * d_q = nullptr, * d_out_lin = nullptr, * d_out_ring = nullptr;
+
+    const size_t full_elems = (size_t) total_tok * n_head_kv * d;
+    const size_t hot_elems  = (size_t) HOT_RING_CAP * n_head_kv * d;
+    CK(hipMalloc(&d_K_full, full_elems * sizeof(__half)));
+    CK(hipMalloc(&d_V_full, full_elems * sizeof(__half)));
+    CK(hipMalloc(&d_K_lin,  full_elems * sizeof(__half)));
+    CK(hipMalloc(&d_V_lin,  full_elems * sizeof(__half)));
+    CK(hipMalloc(&d_K_hot,  hot_elems  * sizeof(__half)));
+    CK(hipMalloc(&d_V_hot,  hot_elems  * sizeof(__half)));
+    CK(hipMalloc(&d_q,      h_q.size() * sizeof(float)));
+    CK(hipMalloc(&d_out_lin,  (size_t) n_head * d * sizeof(float)));
+    CK(hipMalloc(&d_out_ring, (size_t) n_head * d * sizeof(float)));
+
+    CK(hipMemcpy(d_K_full, h_K.data(), full_elems * sizeof(__half), hipMemcpyHostToDevice));
+    CK(hipMemcpy(d_V_full, h_V.data(), full_elems * sizeof(__half), hipMemcpyHostToDevice));
+    CK(hipMemcpy(d_q, h_q.data(), h_q.size() * sizeof(float), hipMemcpyHostToDevice));
+
+    Geometry geom{};
+    geom.n_head    = n_head;
+    geom.n_head_kv = n_head_kv;
+    geom.head_dim  = d;
+    geom.max_ctx   = total_tok + 256;
+    geom.rope_dims = rope_dims;
+    geom.rope_base = rope_base;
+
+    // 1. Reference linear-mode FoldKvCache
+    FoldKvCache lin_cache;
+    if (!lin_cache.init(geom)) { fprintf(stderr, "FAIL lin init\n"); return 1; }
+    lin_cache.ingest(d_K_full, d_V_full, total_tok, nullptr, /*is_ring=*/false);
+    if (!lin_cache.decode_attn(d_q, d_K_full, d_V_full, nullptr, d_out_lin, total_tok, scale, nullptr, false)) {
+        fprintf(stderr, "FAIL lin decode_attn\n"); return 1;
+    }
+
+    // 2. Ring-mode multi-chunk prefill (materialize_prefill -> copy new chunk -> ingest_prefill)
+    FoldKvCache ring_cache;
+    if (!ring_cache.init(geom)) { fprintf(stderr, "FAIL ring init\n"); return 1; }
+
+    for (int pbase = 0; pbase < total_tok; pbase += chunk_sz) {
+        const int nt = std::min(chunk_sz, total_tok - pbase);
+        // Zero linear scratch before each chunk to prove materialize_prefill reconstructs prefix
+        CK(hipMemset(d_K_lin, 0, full_elems * sizeof(__half)));
+        CK(hipMemset(d_V_lin, 0, full_elems * sizeof(__half)));
+        if (pbase > 0) {
+            ring_cache.materialize_prefill(d_K_lin, d_V_lin, d_K_hot, d_V_hot, pbase, nullptr);
+        }
+        const size_t off = (size_t) pbase * n_head_kv * d;
+        const size_t cnt = (size_t) nt * n_head_kv * d;
+        CK(hipMemcpy(d_K_lin + off, d_K_full + off, cnt * sizeof(__half), hipMemcpyDeviceToDevice));
+        CK(hipMemcpy(d_V_lin + off, d_V_full + off, cnt * sizeof(__half), hipMemcpyDeviceToDevice));
+        ring_cache.ingest_prefill(d_K_lin, d_V_lin, d_K_hot, d_V_hot, pbase, nt, nullptr);
+    }
+
+    if (!ring_cache.decode_attn(d_q, d_K_hot, d_V_hot, nullptr, d_out_ring, total_tok, scale, nullptr, /*is_ring=*/true)) {
+        fprintf(stderr, "FAIL ring decode_attn\n"); return 1;
+    }
+    CK(hipDeviceSynchronize());
+
+    std::vector<float> o_lin((size_t) n_head * d), o_ring((size_t) n_head * d);
+    CK(hipMemcpy(o_lin.data(),  d_out_lin,  o_lin.size()  * sizeof(float), hipMemcpyDeviceToHost));
+    CK(hipMemcpy(o_ring.data(), d_out_ring, o_ring.size() * sizeof(float), hipMemcpyDeviceToHost));
+
+    double err2 = 0.0, ref2 = 0.0;
+    for (size_t i = 0; i < o_lin.size(); ++i) {
+        const double diff = (double) o_ring[i] - (double) o_lin[i];
+        err2 += diff * diff;
+        ref2 += (double) o_lin[i] * o_lin[i];
+    }
+    const double rel_l2 = sqrt(err2 / std::max(ref2, 1e-12));
+
+    // 3. Test reset() and re-ingest
+    const int chunks_before = ring_cache.packed_chunks();
+    ring_cache.reset();
+    if (ring_cache.packed_chunks() != 0) {
+        fprintf(stderr, "FAIL reset(): packed_chunks=%d\n", ring_cache.packed_chunks());
+        return 1;
+    }
+    ring_cache.ingest(d_K_full, d_V_full, total_tok, nullptr, false);
+    if (ring_cache.packed_chunks() != chunks_before) {
+        fprintf(stderr, "FAIL re-ingest after reset(): %d != %d\n",
+                ring_cache.packed_chunks(), chunks_before);
+        return 1;
+    }
+
+    CK(hipFree(d_K_full)); CK(hipFree(d_V_full));
+    CK(hipFree(d_K_lin));  CK(hipFree(d_V_lin));
+    CK(hipFree(d_K_hot));  CK(hipFree(d_V_hot));
+    CK(hipFree(d_q));      CK(hipFree(d_out_lin)); CK(hipFree(d_out_ring));
+
+    // Ring vs linear uses identical hot tail and cold pages (minor calibration mu difference
+    // because first chunk calibrates on fewer pages than full-sequence ingest).
+    if (rel_l2 > 0.05) {
+        fprintf(stderr, "FAIL ring vs linear prefill: rel_l2=%.5f\n", rel_l2);
+        return 1;
+    }
+    printf("PASS ring prefill wraparound & reset (chunks=%d, rel_l2=%.5f)\n", chunks_before, rel_l2);
+    return 0;
+}
