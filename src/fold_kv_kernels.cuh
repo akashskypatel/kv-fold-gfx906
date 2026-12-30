@@ -698,7 +698,6 @@ __global__ void __launch_bounds__(256) k_fold_v4_score_pages(
 
     __shared__ int32_t s_q4[MAX_G][64];
     __shared__ float   s_qsc[MAX_G];
-    __shared__ float   s_qinvn[MAX_G];
     __shared__ float   s_qnrm2[MAX_G];
 
     const int total_q4 = G * n_i32;
@@ -709,11 +708,8 @@ __global__ void __launch_bounds__(256) k_fold_v4_score_pages(
         s_q4[g][j] = q4_base[idx];
     }
     if (tid < G) {
-        const float qn2   = d_q_ir_nrm2 ? d_q_ir_nrm2[h * G + tid] : 0.0f;
-        const float inv_n = (qn2 > 1e-12f) ? rsqrtf(qn2) : 1.0f;
-        s_qsc[tid]        = d_q_ir_scale[h * G + tid] * inv_n;
-        s_qinvn[tid]      = inv_n;
-        s_qnrm2[tid]      = qn2;
+        s_qsc[tid]   = d_q_ir_scale[h * G + tid];
+        s_qnrm2[tid] = d_q_ir_nrm2 ? d_q_ir_nrm2[h * G + tid] : 0.0f;
     }
     __syncthreads();
 
@@ -743,7 +739,7 @@ __global__ void __launch_bounds__(256) k_fold_v4_score_pages(
                 float sc = (float) acc * s_qsc[g] * csc;
                 if (cvar > 0.0f) {
                     const float sig2 = a2 * s_qnrm2[g] * cvar;
-                    sc += fminf(0.5f * sig2, 2.0f) * inv_a * s_qinvn[g];
+                    sc += fminf(0.5f * sig2, 4.0f) * inv_a;
                 }
                 best = fmaxf(best, sc);
             }
@@ -762,7 +758,7 @@ __global__ void __launch_bounds__(256) k_fold_v4_score_pages(
                 float sc = (float) acc * s_qsc[g] * csc;
                 if (cvar > 0.0f) {
                     const float sig2 = a2 * s_qnrm2[g] * cvar;
-                    sc += fminf(0.5f * sig2, 2.0f) * inv_a * s_qinvn[g];
+                    sc += fminf(0.5f * sig2, 4.0f) * inv_a;
                 }
                 best = fmaxf(best, sc);
             }
@@ -1067,7 +1063,6 @@ __global__ void __launch_bounds__(256) k_fold_v4_score_pages_prefill(
 
     __shared__ int32_t s_q4[MAX_G][64];
     __shared__ float   s_qsc[MAX_G];
-    __shared__ float   s_qinvn[MAX_G];
     __shared__ float   s_qnrm2[MAX_G];
 
     const int total_q4 = G * n_i32;
@@ -1088,11 +1083,8 @@ __global__ void __launch_bounds__(256) k_fold_v4_score_pages_prefill(
             s_q4[g][j] = q4_base[idx];
         }
         if (tid < G) {
-            const float qn2   = d_pf_q_ir_nrm2 ? d_pf_q_ir_nrm2[qg_base + tid] : 0.0f;
-            const float inv_n = (qn2 > 1e-12f) ? rsqrtf(qn2) : 1.0f;
-            s_qsc[tid]        = d_pf_q_ir_scale[qg_base + tid] * inv_n;
-            s_qinvn[tid]      = inv_n;
-            s_qnrm2[tid]      = qn2;
+            s_qsc[tid]   = d_pf_q_ir_scale[qg_base + tid];
+            s_qnrm2[tid] = d_pf_q_ir_nrm2 ? d_pf_q_ir_nrm2[qg_base + tid] : 0.0f;
         }
         __syncthreads();
 
@@ -1113,7 +1105,7 @@ __global__ void __launch_bounds__(256) k_fold_v4_score_pages_prefill(
                         float sc = (float) acc * s_qsc[g] * csc;
                         if (cvar > 0.0f) {
                             const float sig2 = a2 * s_qnrm2[g] * cvar;
-                            sc += fminf(0.5f * sig2, 2.0f) * inv_a * s_qinvn[g];
+                            sc += fminf(0.5f * sig2, 4.0f) * inv_a;
                         }
                         best = fmaxf(best, sc);
                     }
@@ -1131,7 +1123,7 @@ __global__ void __launch_bounds__(256) k_fold_v4_score_pages_prefill(
                         float sc = (float) acc * s_qsc[g] * csc;
                         if (cvar > 0.0f) {
                             const float sig2 = a2 * s_qnrm2[g] * cvar;
-                            sc += fminf(0.5f * sig2, 2.0f) * inv_a * s_qinvn[g];
+                            sc += fminf(0.5f * sig2, 4.0f) * inv_a;
                         }
                         best = fmaxf(best, sc);
                     }
