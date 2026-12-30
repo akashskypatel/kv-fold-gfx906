@@ -5,7 +5,7 @@ Engine-agnostic, model-agnostic **Fold-KV v4.4** HIP kernel library tuned for **
 ## What It Provides
 - **Pre-RoPE 3-bit / asymmetric K3-V2 Lloyd-Max cold archive** (`10 x 3-bit` or `16 x 2-bit` codes per `uint32_t`, single-cycle `v_bfe_u32` extraction) with exact inverse-RoPE on ingest, on-the-fly forward-RoPE on decode, and **MMSE Cold-K Temperature Equalization** (`cold_k_gain = 1.0172`).
 - **Order-32 Sylvester–Hadamard (`H32`) block rotation** on all value dims and NoPE key dims (`[align32(rope_dims), d)`).
-- **RoPE-invariant subspace ($M_{\text{IR}}$) 16-token centered INT8 radar** (`v_dot4_i32_i8`) with log-normal within-sub-block variance spread bonus and **Stage-1.5 exact cold-token + coherent-pair pre-RoPE refinement** (`s15_k = 48`, `s15_pair_weight = 0.50`).
+- **RoPE-invariant subspace ($M_{\text{IR}}$) 16-token centered INT8 radar** (`v_dot4_i32_i8`) with log-normal within-sub-block variance spread bonus and **Stage-1.5 exact cold-token + coherent-pair pre-RoPE refinement** (`s15_k = 24`, `s15_pair_weight = 0.50`).
 - **Z-scored Participation-Ratio adaptive page budget** ($k_{\text{eff}} \in [k_{\min}, k_{\max}]$) + opt-in **Philox4x32-10 systematic PPS Horvitz–Thompson tail survey** + opt-in **zero-drop value moment residual**.
 - **Opt-in block-sparse prefill compaction (`materialize_sparse_prefill`, `use_sparse_pf=true`)** using the $M_{\text{IR}}$ INT8 radar to score cold pages across pooled chunk queries and unpack only the top `pf_k` (default `48`) cold pages + hot sinks/tail + new chunk into a compact prefix.
 - **Async side-stream `ingest_prefill` overlap (`wait_prefill_ingest`)** executing cold-page quantization and hot-ring updates on a per-device non-blocking HIP stream overlapped with prefill attention.

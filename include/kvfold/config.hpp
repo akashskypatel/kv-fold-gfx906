@@ -42,7 +42,7 @@ struct Config {
     int   pf_k             = 48;           // top-k cold pages materialized per KV head in sparse prefill [8..MAX_PF_K]
     bool  use_async_ingest = true;         // overlap ingest_prefill on per-device side HIP stream
     float cold_k_gain      = 1.0172f;      // MMSE key temperature equalization for 3-bit K vs FP16 hot window (PhaseAttn v6/v7)
-    int   s15_k            = 48;           // Stage-1.5 exact cold-K + coherent-pair candidate pool [0..MAX_PF_K] (0=off)
+    int   s15_k            = 24;           // Stage-1.5 exact cold-K + coherent-pair candidate pool [0..MAX_PF_K] (0=off)
     float s15_pair_blend   = 0.5f;         // Stage-1.5 coherent-pair blend weight [0..1]
 };
 

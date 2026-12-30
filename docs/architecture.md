@@ -39,7 +39,7 @@ where $R_{\text{f16}} = 4 H_{\text{kv}} d$ bytes/token/layer and $A_{\text{layer
 3. **Log-Normal Within-Sub-Block Spread Bonus (`use_spread=true`)**:
    - Each sub-block records its isotropic variance $v_{\text{sb}} = \max(\overline{\|x\|^2} - \|\bar{x}\|^2, 0) / |M_{\text{IR}}|$.
    - Radar adds $\min(\tfrac{1}{2} a^2 \|q_{\text{IR}}\|^2 v_{\text{sb}}, 4.0) / a$ (where $a = \text{attn\_scale}$), preventing high-variance needle pages from being under-scored by their mean.
-4. **Stage-1.5 Exact Cold-Token + Coherent-Pair Pre-RoPE Refinement (`k_fold_v4_refine_s15`, `s15_k=48`, `s15_pair_weight=0.50`)**:
+4. **Stage-1.5 Exact Cold-Token + Coherent-Pair Pre-RoPE Refinement (`k_fold_v4_refine_s15`, `s15_k=24`, `s15_pair_weight=0.50`)**:
    - Before PR selection, when $M > k_{\max}$ and `s15_k > 0`, `k_fold_v4_refine_s15` reranks the top $\min(M, \text{s15\_k})$ Stage-1 radar candidates by scanning their exact dequantized 3-bit pre-RoPE $M_{\text{IR}}$ keys across all 64 tokens per page and computing $\max_{t}\!\left(\max(s_t,\; w_{\text{pair}} (s_t + s_{t+1}))\right)$ (where $w_{\text{pair}} = \text{s15\_pair\_weight}$, default `0.50`). This sharpens retrieval of multi-token needles whose mean sub-block radar score is diluted by surrounding filler tokens.
 5. **Z-Scored Participation-Ratio Budget (`k_fold_v4_select_pages`)**:
    - Top-$K$ page scores are z-scored ($z_r = (s_r - \bar{s}) / \sigma_s$), converted to softmax weights $p_r \propto \exp((z_r - z_0)/\tau)$, and mapped to an adaptive unfold count:
