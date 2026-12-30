@@ -43,6 +43,9 @@ typedef struct kvfold_config {
     int32_t use_sparse_pf;
     int32_t pf_k;
     int32_t use_async_ingest;
+    float   cold_k_gain;
+    int32_t s15_k;
+    float   s15_pair_blend;
 } kvfold_config_t;
 
 typedef struct kvfold_layout {

@@ -377,7 +377,8 @@ __global__ void __launch_bounds__(256) k_fold_v4_unpack_cold(
     Strides st,
     int Hkv, int d, int rope_dims, int S,
     size_t lin_rs, size_t lin_hs, int v2bit, int h32_k_start, int use_h32,
-    const int32_t * __restrict__ d_sel_pages = nullptr, int sel_stride = 0
+    const int32_t * __restrict__ d_sel_pages = nullptr, int sel_stride = 0,
+    float cold_k_gain = 1.0f
 ) {
     const int out_slot = blockIdx.x;
     const int h        = blockIdx.y;
@@ -451,7 +452,7 @@ __global__ void __launch_bounds__(256) k_fold_v4_unpack_cold(
                 cs = ncs;
                 sn = nsn;
             }
-            d_K_lin[dst] = __float2half(y);
+            d_K_lin[dst] = __float2half(y * cold_k_gain);
         }
         __syncthreads();
 
@@ -552,7 +553,8 @@ __global__ void __launch_bounds__(256) k_fold_v4_gather_kv(
     __half         * __restrict__ d_V_out,
     Strides st,
     int Hkv, int d, int rope_dims, int S, int cold_end, int n_pos,
-    int hot_ring_mask, size_t hot_rs, size_t hot_hs, int v2bit, int h32_k_start, int use_h32
+    int hot_ring_mask, size_t hot_rs, size_t hot_hs, int v2bit, int h32_k_start, int use_h32,
+    float cold_k_gain = 1.0f
 ) {
     const int out_idx = blockIdx.x;
     const int h       = blockIdx.y;
@@ -604,7 +606,7 @@ __global__ void __launch_bounds__(256) k_fold_v4_gather_kv(
             kv = (t < half) ? (x0 * cs - x1 * sn) : (x0 * sn + x1 * cs);
         }
     }
-    d_K_out[dst] = __float2half(kv);
+    d_K_out[dst] = __float2half(kv * cold_k_gain);
 
     const uint32_t vword = d_v_codes[(size_t) h * st.v_codes + ((size_t) ci * CHUNK_SIZE + tok) * v_words + w_vt];
     const float    vc_f  = v2bit ? lm2_dequant(ubfe2(vword, b_vt))
@@ -773,15 +775,19 @@ __global__ void __launch_bounds__(256) k_fold_v4_score_pages(
 // ============================================================================
 // 5. Z-scored Participation-Ratio adaptive page selection (k_eff in [k_min, k_max])
 //    + optional exact systematic PPS Horvitz-Thompson tail survey (ht_tail > 0).
+//    When d_cand_map != nullptr, scores[0..M-1] correspond to global page IDs
+//    d_cand_map[h * cand_stride + i] (already sorted ascending for L2 locality).
 // ============================================================================
 __global__ void __launch_bounds__(256) k_fold_v4_select_pages(
-    const float * __restrict__ d_page_scores, // [Hkv, max_chunks]
-    int32_t     * __restrict__ d_sel_pages,   // [Hkv, MAX_K]
-    float       * __restrict__ d_sel_delta,   // [Hkv, MAX_K] (0 for exact top-k, -log(pi) for HT tail)
-    int32_t     * __restrict__ d_k_eff,       // [Hkv]
+    const float   * __restrict__ d_page_scores, // [Hkv, page_sc_stride]
+    int32_t       * __restrict__ d_sel_pages,   // [Hkv, MAX_K]
+    float         * __restrict__ d_sel_delta,   // [Hkv, MAX_K] (0 for exact top-k, -log(pi) for HT tail)
+    int32_t       * __restrict__ d_k_eff,       // [Hkv]
     size_t page_sc_stride,
     int M, int k_min, int k_max, float pr_tau, float pr_gamma,
-    int ht_tail, uint32_t step_seed
+    int ht_tail, uint32_t step_seed,
+    const int32_t * __restrict__ d_cand_map = nullptr,
+    int cand_stride = 0
 ) {
     const int h    = blockIdx.x;
     const int tid  = threadIdx.x;
@@ -902,8 +908,9 @@ __global__ void __launch_bounds__(256) k_fold_v4_select_pages(
             }
             s_top_idx[j + 1] = key;
         }
+        const int32_t * cand_map = d_cand_map ? (d_cand_map + (size_t) h * cand_stride) : nullptr;
         for (int i = 0; i < k_eff; ++i) {
-            d_sel_pages[(size_t) h * MAX_K + i] = s_top_idx[i];
+            d_sel_pages[(size_t) h * MAX_K + i] = cand_map ? cand_map[s_top_idx[i]] : s_top_idx[i];
             d_sel_delta[(size_t) h * MAX_K + i] = 0.0f;
         }
 
@@ -953,7 +960,7 @@ __global__ void __launch_bounds__(256) k_fold_v4_select_pages(
                 cdf += wj;
                 if (cdf >= next_tau) {
                     const float pi_j = fminf(1.0f, fmaxf((float) r_tail * wj / fmaxf(sum_w_cap, 1e-12f), 1e-6f));
-                    d_sel_pages[(size_t) h * MAX_K + total_sel] = ci;
+                    d_sel_pages[(size_t) h * MAX_K + total_sel] = cand_map ? cand_map[ci] : ci;
                     d_sel_delta[(size_t) h * MAX_K + total_sel] = -logf(pi_j);
                     ++total_sel;
                     ++drawn;
@@ -1214,6 +1221,107 @@ __global__ void __launch_bounds__(256) k_fold_v4_select_pages_prefill(
 }
 
 // ============================================================================
+// 5c. Stage-1.5 Exact Cold-Token + Coherent-Pair Pre-RoPE Refinement
+//     (coherence-llm v1.4): unpacks ONLY KIVI-3 K on the coarse candidate pool
+//     (zero RoPE sincosf, zero V unpack), bath-centers in FP32, and scores
+//     (1 - pair_blend) * max_t s_t + pair_blend * max_t 0.5*(s_t + s_{t+1}).
+// ============================================================================
+template <int G>
+__global__ void __launch_bounds__(256) k_fold_v4_refine_s15(
+    const float    * __restrict__ d_q_pre_ir,   // [Hkv, G, d] scaled pre-RoPE M_IR query
+    const float    * __restrict__ d_mu,         // [Hkv, d] pre-RoPE bath mean
+    const uint32_t * __restrict__ d_k_codes,
+    const __half   * __restrict__ d_k_low,
+    const __half   * __restrict__ d_k_alpha,
+    const int32_t  * __restrict__ d_cand_pages, // [Hkv, MAX_PF_K]
+    float          * __restrict__ d_s15_scores, // [Hkv, MAX_PF_K]
+    Strides st,
+    int d, int h32_k_start, int use_h32, float inv_attn_scale, float pair_blend
+) {
+    const int cand_idx = blockIdx.x;
+    const int h        = blockIdx.y;
+    const int tid      = threadIdx.x;
+    const int key      = tid >> 3; // 0..31
+    const int p8       = tid & 7;  // 0..7
+    const int words    = kivi3_words(d);
+    const int ci       = d_cand_pages[(size_t) h * MAX_PF_K + cand_idx];
+
+    __shared__ float    s_q[G][MAX_D];
+    __shared__ float    s_sc[G][CHUNK_SIZE];
+    __shared__ float    s_k_low[MAX_D];
+    __shared__ float    s_k_alpha[MAX_D];
+    __shared__ uint32_t s_codes[32][MAX_WORDS];
+
+    const float * q_base = d_q_pre_ir + (size_t) h * G * d;
+    for (int g = 0; g < G; ++g) {
+        if (tid < d) {
+            float qv = q_base[(size_t) g * d + tid];
+            if (use_h32 && tid >= h32_k_start) qv = h32(qv, tid & 31);
+            s_q[g][tid] = qv;
+        }
+    }
+    if (tid < d) {
+        float mu = d_mu[(size_t) h * d + tid];
+        if (use_h32 && tid >= h32_k_start) mu = h32(mu, tid & 31);
+        s_k_low[tid]   = __half2float(d_k_low  [(size_t) h * st.k_meta + (size_t) ci * d + tid]) - mu;
+        s_k_alpha[tid] = __half2float(d_k_alpha[(size_t) h * st.k_meta + (size_t) ci * d + tid]);
+    }
+    __syncthreads();
+
+    const uint32_t * k_page = d_k_codes + (size_t) h * st.k_codes + (size_t) ci * CHUNK_SIZE * words;
+    const int total_w32 = 32 * words;
+
+    for (int step = 0; step < 2; ++step) {
+        const int tok0 = step * 32;
+        const uint32_t * k_src = k_page + (size_t) tok0 * words;
+        for (int idx = tid; idx < total_w32; idx += blockDim.x) {
+            const int r = idx / words;
+            const int w = idx - r * words;
+            s_codes[r][w] = k_src[idx];
+        }
+        __syncthreads();
+
+        float dot[G];
+#pragma unroll
+        for (int g = 0; g < G; ++g) dot[g] = 0.0f;
+
+        int wj = 0, bj = p8 * 3;
+        for (int j = p8; j < d; j += 8) {
+            const uint32_t c = ubfe3(s_codes[key][wj], bj);
+            const float kv   = s_k_low[j] + lm3_dequant(c) * s_k_alpha[j];
+#pragma unroll
+            for (int g = 0; g < G; ++g) dot[g] += s_q[g][j] * kv;
+            bj += 24;
+            if (bj >= 30) { bj -= 30; ++wj; }
+        }
+
+#pragma unroll
+        for (int g = 0; g < G; ++g) {
+            dot[g] += __shfl_xor(dot[g], 1, 64);
+            dot[g] += __shfl_xor(dot[g], 2, 64);
+            dot[g] += __shfl_xor(dot[g], 4, 64);
+            if (p8 == 0) s_sc[g][tok0 + key] = dot[g];
+        }
+        __syncthreads();
+    }
+
+    if (tid < CHUNK_SIZE) {
+        float best = -INFINITY;
+        const float w1 = 1.0f - pair_blend;
+        for (int g = 0; g < G; ++g) {
+            const float s0  = s_sc[g][tid];
+            const float sc1 = max64(s0);
+            const float sp  = (tid < CHUNK_SIZE - 1) ? (0.5f * (s0 + s_sc[g][tid + 1])) : -INFINITY;
+            const float sc2 = max64(sp);
+            best = fmaxf(best, w1 * sc1 + pair_blend * sc2);
+        }
+        if (tid == 0) {
+            d_s15_scores[(size_t) h * MAX_PF_K + cand_idx] = best * inv_attn_scale;
+        }
+    }
+}
+
+// ============================================================================
 // 6. GQA-shared Split-K Decode (in-place FP16 hot + on-the-fly RoPE KIVI-3 cold)
 // ============================================================================
 template <int G>
@@ -1236,7 +1344,8 @@ __global__ void __launch_bounds__(256) k_fold_v4_decode_split(
     Strides st,
     int Hkv, int d, int rope_dims, int S, int cold_end, int n_hot,
     int n_hot_splits, int max_splits, int hot_ring_mask,
-    size_t kv_rs, size_t kv_hs, int v2bit, int h32_k_start, int use_h32
+    size_t kv_rs, size_t kv_hs, int v2bit, int h32_k_start, int use_h32,
+    float cold_k_gain = 1.0f
 ) {
     const int h   = blockIdx.x;
     const int sp  = blockIdx.y;
@@ -1271,11 +1380,12 @@ __global__ void __launch_bounds__(256) k_fold_v4_decode_split(
     __shared__ float    s_v_low[32][MAX_VG];    // 1 KB
     __shared__ float    s_v_alpha[32][MAX_VG];  // 1 KB
 
-    const bool is_cold = (sp >= n_hot_splits);
+    const bool  is_cold = (sp >= n_hot_splits);
+    const float q_gain  = is_cold ? cold_k_gain : 1.0f;
     const float * q_base = d_q_scaled + (size_t) h * G * d;
     for (int g = 0; g < G; ++g) {
         if (tid < d) {
-            float qv = q_base[(size_t) g * d + tid];
+            float qv = q_base[(size_t) g * d + tid] * q_gain;
             if (use_h32 && is_cold && tid >= h32_k_start) {
                 qv = h32(qv, tid & 31);
             }
@@ -1756,7 +1866,8 @@ __global__ void __launch_bounds__(256) k_fold_v4_indexed_mqa_tiles(
     float          * __restrict__ d_partials,  // [n_heads, gridDim.y, full_dim + 2]
     Strides st,
     int sub_d, int full_dim, int S, int cold_end, int limit, int n_kv,
-    int hot_ring_mask, size_t hot_rs, size_t hot_hs, int v2bit, int use_h32
+    int hot_ring_mask, size_t hot_rs, size_t hot_hs, int v2bit, int use_h32,
+    float cold_k_gain = 1.0f
 ) {
     __shared__ float s_red[4];
     const int h    = blockIdx.x;
@@ -1770,7 +1881,8 @@ __global__ void __launch_bounds__(256) k_fold_v4_indexed_mqa_tiles(
 
     const bool active   = lane < full_dim;
     const float query   = active ? d_q[(size_t) h * full_dim + lane] : 0.0f;
-    const float query_h = (use_h32 && active) ? h32(query, lane & 31) : query;
+    const float q_cold  = query * cold_k_gain;
+    const float query_h = (use_h32 && active) ? h32(q_cold, lane & 31) : q_cold;
     const float scale   = rsqrtf((float) full_dim);
 
     const int hf      = active ? (lane / sub_d) : 0;

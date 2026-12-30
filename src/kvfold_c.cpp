@@ -39,6 +39,9 @@ static kvfold::Config to_cpp_cfg(const kvfold_config_t * c) {
     out.use_sparse_pf    = c->use_sparse_pf != 0;
     out.pf_k             = c->pf_k;
     out.use_async_ingest = c->use_async_ingest != 0;
+    out.cold_k_gain      = c->cold_k_gain;
+    out.s15_k            = c->s15_k;
+    out.s15_pair_blend   = c->s15_pair_blend;
     return out;
 }
 
@@ -61,6 +64,9 @@ static kvfold_config_t to_c_cfg(const kvfold::Config & c) {
     out.use_sparse_pf    = c.use_sparse_pf ? 1 : 0;
     out.pf_k             = c.pf_k;
     out.use_async_ingest = c.use_async_ingest ? 1 : 0;
+    out.cold_k_gain      = c.cold_k_gain;
+    out.s15_k            = c.s15_k;
+    out.s15_pair_blend   = c.s15_pair_blend;
     return out;
 }
 

@@ -41,6 +41,9 @@ struct Config {
     bool  use_sparse_pf    = false;        // opt-in block-sparse prefill compaction via M_IR INT8 radar
     int   pf_k             = 48;           // top-k cold pages materialized per KV head in sparse prefill [8..MAX_PF_K]
     bool  use_async_ingest = true;         // overlap ingest_prefill on per-device side HIP stream
+    float cold_k_gain      = 1.0172f;      // MMSE key temperature equalization for 3-bit K vs FP16 hot window (PhaseAttn v6/v7)
+    int   s15_k            = 48;           // Stage-1.5 exact cold-K + coherent-pair candidate pool [0..MAX_PF_K] (0=off)
+    float s15_pair_blend   = 0.5f;         // Stage-1.5 coherent-pair blend weight [0..1]
 };
 
 // Strided memory descriptor for caller-owned FP16 KV slabs (token-major, head-major, or interleaved).
@@ -111,6 +114,16 @@ inline void apply_env_overrides(Config & cfg, const char * prefix = "KVFOLD_") {
     if (const char * e = get("ASYNC_INGEST")) {
         cfg.use_async_ingest = (std::atoi(e) != 0);
     }
+    if (const char * e = get("COLD_K_GAIN")) {
+        const float v = std::strtof(e, nullptr);
+        if (v >= 0.5f && v <= 2.0f) cfg.cold_k_gain = v;
+    }
+    if (const char * e = get("S15_K")) {
+        cfg.s15_k = std::max(0, std::min(MAX_PF_K, std::atoi(e)));
+    }
+    if (const char * e = get("S15_PAIR")) {
+        cfg.s15_pair_blend = std::max(0.0f, std::min(1.0f, std::strtof(e, nullptr)));
+    }
 }
 
 // Exact per-layer archive + radar scratch estimate (excluding caller-owned hot ring & prefill scratch).
@@ -150,7 +163,7 @@ inline size_t estimate_layer_archive_bytes(const Geometry & geom, const Config &
                 sizeof(int32_t) +
                 max_splits * G * (D + 2) * sizeof(float) +
                 PF_QGROUPS * G * (D * sizeof(int8_t) + 2 * sizeof(float)) +
-                MAX_PF_K * sizeof(int32_t)
+                MAX_PF_K * (sizeof(int32_t) + sizeof(float))
             );
         per_layer += radar;
     }
