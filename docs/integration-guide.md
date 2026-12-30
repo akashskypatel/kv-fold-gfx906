@@ -89,7 +89,7 @@ For each layer `l` processing prompt chunk `[pbase, pbase + nt)` (with post-RoPE
    ```
 5. Run your engine's FP16 prefill attention over `d_K_lin` / `d_V_lin` with effective prefix length `pf_pbase` (total keys `pf_pbase + nt`).
 
-*(Runtime overrides via `apply_env_overrides`: `PF_SPARSE=0|1`, `PF_K=8..128`, `ASYNC_INGEST=0|1`.)*
+*(Runtime overrides via `apply_env_overrides`: `PF_SPARSE=0|1` (default `0`, opt-in), `PF_K=8..128`, `ASYNC_INGEST=0|1` (default `1`).)*
 
 ### Step 4: Single-Token Decode Loop
 1. Write the new token's post-RoPE `K` and `V` into `d_K_hot[l]` / `d_V_hot[l]` at slot `kvfold::hot_slot(pos, cfg.sink_tokens)`.

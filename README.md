@@ -7,7 +7,7 @@ Engine-agnostic, model-agnostic **Fold-KV v4.4** HIP kernel library tuned for **
 - **Order-32 Sylvester–Hadamard (`H32`) block rotation** on all value dims and NoPE key dims (`[align32(rope_dims), d)`).
 - **RoPE-invariant subspace ($M_{\text{IR}}$) 16-token centered INT8 radar** (`v_dot4_i32_i8`) with log-normal within-sub-block variance spread bonus.
 - **Z-scored Participation-Ratio adaptive page budget** ($k_{\text{eff}} \in [k_{\min}, k_{\max}]$) + opt-in **Philox4x32-10 systematic PPS Horvitz–Thompson tail survey** + opt-in **zero-drop value moment residual**.
-- **Block-sparse prefill compaction (`materialize_sparse_prefill`)** using the $M_{\text{IR}}$ INT8 radar to score cold pages across pooled chunk queries and unpack only the top `pf_k` (default `48`) cold pages + hot sinks/tail + new chunk into a compact prefix.
+- **Opt-in block-sparse prefill compaction (`materialize_sparse_prefill`, `use_sparse_pf=true`)** using the $M_{\text{IR}}$ INT8 radar to score cold pages across pooled chunk queries and unpack only the top `pf_k` (default `48`) cold pages + hot sinks/tail + new chunk into a compact prefix.
 - **Async side-stream `ingest_prefill` overlap (`wait_prefill_ingest`)** executing cold-page quantization and hot-ring updates on a per-device non-blocking HIP stream overlapped with prefill attention.
 - **GQA-shared Split-K Wave64 FlashDecode** + **fused indexed MQA tile decode** for models with native sparse indexers.
 - **Zero engine dependencies**: depends only on ROCm HIP runtime and C++17 STL, with pluggable `Allocator` / `Logger`, explicit `Geometry` / `Config` structs, and a stable C11 ABI (`kvfold/kvfold_c.h`).

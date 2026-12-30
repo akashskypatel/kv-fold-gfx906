@@ -22,7 +22,7 @@ int main(void) {
 
     kvfold_config_t cfg = kvfold_default_config();
     if (cfg.k_min != 8 || cfg.k_max != 16 || cfg.use_h32 != 1 || cfg.use_spread != 1 ||
-        cfg.use_sparse_pf != 1 || cfg.pf_k != 48 || cfg.use_async_ingest != 1) {
+        cfg.use_sparse_pf != 0 || cfg.pf_k != 48 || cfg.use_async_ingest != 1) {
         fprintf(stderr, "FAIL: unexpected kvfold_default_config values\n");
         return 1;
     }

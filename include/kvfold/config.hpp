@@ -38,7 +38,7 @@ struct Config {
     bool  use_residual     = false;        // opt-in zero-drop value moment residual
     float res_var_scale    = 0.0f;         // diagonal key variance weight in residual [0..1]
     int   sel_stride       = 1;            // periodic radar reuse stride (1..16)
-    bool  use_sparse_pf    = true;         // block-sparse prefill compaction via M_IR INT8 radar
+    bool  use_sparse_pf    = false;        // opt-in block-sparse prefill compaction via M_IR INT8 radar
     int   pf_k             = 48;           // top-k cold pages materialized per KV head in sparse prefill [8..MAX_PF_K]
     bool  use_async_ingest = true;         // overlap ingest_prefill on per-device side HIP stream
 };

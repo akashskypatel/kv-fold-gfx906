@@ -41,6 +41,7 @@ struct FoldKvCache::Impl {
     bool   logged_mqa      = false;
     bool   logged_pf       = false;
     int    device_id       = 0;
+    bool   pipe_retained   = false;
 
     // Precomputed RoPE frequencies & M_IR mask
     float * d_rope_freq = nullptr; // [rope_dims/2]
@@ -153,6 +154,19 @@ struct IngestPipe {
     hipEvent_t  ev_done  = nullptr;
     bool        inited   = false;
     bool        pending  = false;
+    int         refcount = 0;
+
+    void retain() { ++refcount; }
+
+    void release() {
+        sync_host();
+        if (refcount > 0 && --refcount == 0) {
+            if (ev_ready) { (void) hipEventDestroy(ev_ready); ev_ready = nullptr; }
+            if (ev_done)  { (void) hipEventDestroy(ev_done);  ev_done  = nullptr; }
+            if (stream)   { (void) hipStreamDestroy(stream);  stream   = nullptr; }
+            inited = false;
+        }
+    }
 
     bool ensure(int dev) {
         if (inited) return stream != nullptr;
@@ -199,7 +213,12 @@ static inline int current_dev() {
 FoldKvCache::FoldKvCache() : impl_(new Impl()) {}
 FoldKvCache::~FoldKvCache() {
     if (impl_) {
-        g_ingest_pipes[impl_->device_id].sync_host();
+        if (impl_->pipe_retained) {
+            g_ingest_pipes[impl_->device_id].release();
+            impl_->pipe_retained = false;
+        } else {
+            g_ingest_pipes[impl_->device_id].sync_host();
+        }
         delete impl_;
     }
 }
@@ -211,7 +230,12 @@ FoldKvCache::FoldKvCache(FoldKvCache && other) noexcept : impl_(other.impl_) {
 FoldKvCache & FoldKvCache::operator=(FoldKvCache && other) noexcept {
     if (this != &other) {
         if (impl_) {
-            g_ingest_pipes[impl_->device_id].sync_host();
+            if (impl_->pipe_retained) {
+                g_ingest_pipes[impl_->device_id].release();
+                impl_->pipe_retained = false;
+            } else {
+                g_ingest_pipes[impl_->device_id].sync_host();
+            }
             delete impl_;
         }
         impl_ = other.impl_;
@@ -231,7 +255,12 @@ int    FoldKvCache::packed_chunks() const { return impl_ ? impl_->packed_chunks 
 bool FoldKvCache::init(const Geometry & geom, const Config & cfg,
                        Allocator allocator, Logger logger) {
     if (!impl_) impl_ = new Impl();
-    g_ingest_pipes[impl_->device_id].sync_host();
+    if (impl_->pipe_retained) {
+        g_ingest_pipes[impl_->device_id].release();
+        impl_->pipe_retained = false;
+    } else {
+        g_ingest_pipes[impl_->device_id].sync_host();
+    }
     impl_->free_all();
 
     if (allocator.alloc && !allocator.free) return false;
@@ -373,6 +402,8 @@ bool FoldKvCache::init(const Geometry & geom, const Config & cfg,
 
     impl_->alloc_bytes = total;
     impl_->ready       = true;
+    g_ingest_pipes[impl_->device_id].retain();
+    impl_->pipe_retained = true;
     return true;
 }
 
