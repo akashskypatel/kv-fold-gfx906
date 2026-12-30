@@ -111,3 +111,14 @@ KVFOLD_V2=1 ./build/benchmarks/bench_fold_kv 24 4 256 64 16
 - [`docs/architecture.md`](docs/architecture.md) — math, ring/archive memory layout, crossover formula, and attributions.
 - [`docs/integration-guide.md`](docs/integration-guide.md) — CMake, chunked prefill/decode, custom `Layout`, and C11 FFI guide.
 - [`docs/extraction-plan.md`](docs/extraction-plan.md) — extraction architecture and task tracker.
+
+## Attributions
+Only concepts directly implemented in this library are attributed below (see [`docs/architecture.md`](docs/architecture.md) for mathematical details):
+
+- **Coherence LLM v1.4 & Coherence Lattice** ([`project-89/coherence-llm`](https://github.com/project-89/coherence-llm), [`project-89/coherence-lattice`](https://github.com/project-89/coherence-lattice)) — reversible hot/cold KV split, pre-RoPE $M_{\text{IR}}$ subspace radar, Participation-Ratio adaptive page budget, and Stage-1.5 exact cold-token + coherent-pair pre-RoPE refinement.
+- **PhaseAttn v3.0 / v6–v7** ([`jacksonjp0311-gif/phase-attn`](https://github.com/jacksonjp0311-gif/phase-attn)) — pre-RoPE carrier mean subtraction, 8-level (`phase_q3`) / 4-level (`phase_q2`) Gaussian Lloyd-Max quantization with LSQ scale refinement, asymmetric key-dominant rate allocation, and MMSE Cold-K Temperature Equalization ($1/(1 - D_3) \approx 1.0172$).
+- **Flat Inference v7.1** ([`sfourdrinier/flat-inference`](https://github.com/sfourdrinier/flat-inference)) — order-32 Sylvester–Hadamard (`H32`) block rotation, log-normal within-sub-block variance spread bonus, and systematic PPS Horvitz–Thompson tail sampling with Philox4x32-10 (J. K. Salmon et al., SC 2011).
+- **HorizonKV** ([`ashhart/HKV`](https://github.com/ashhart/HKV)) — opt-in zero-drop value moment residual collapsing pruned cold pages into virtual log-sum-exp splits.
+- **RetrievalAttention / RetroInferV2** ([`microsoft/RetrievalAttention`](https://github.com/microsoft/RetrievalAttention)) — optional second-order diagonal key variance correction for pruned pages and fused sparse-attention dequantization.
+- **StrideKV** ([`iPPLab/StrideKV`](https://github.com/iPPLab/StrideKV)) — periodic cold-page retrieval-stride reuse across decode steps.
+- **Lloyd-Max Scalar Quantization** (J. Max, 1960; S. Lloyd, 1982), **KIVI** (Z. Liu et al., ICML 2024), **StreamingLLM** (G. Xiao et al., ICLR 2024), and **FlashDecoding** (T. Dao et al., 2023) — optimal $\mathcal{N}(0, 1)$ centroids, per-channel K / per-token V layout, attention sinks + sliding hot window, and Split-K online softmax combine.
